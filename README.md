@@ -79,6 +79,6 @@ python tools/read_info.py
 
 ## License & Third-Party Notices
 
-- License: see [LICENSE](LICENSE) (placeholder until selected).
+- License: MIT — see [LICENSE](LICENSE).
 - Third-party libraries (PySide6 LGPL-3.0, Pillow, hidapi): see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 - Security reporting: see [SECURITY.md](SECURITY.md).
