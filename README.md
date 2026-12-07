@@ -4,7 +4,7 @@
 >
 > Use at your own risk. Sending malformed or wrong-model packets to keyboard flash can cause unexpected behaviour. Screen uploads are only enabled for devices explicitly verified and listed in `devices/`.
 
-Unofficial Windows desktop tool for the **Ajazz x Nacodex MK87 Pro** (USB cable `0c45:8047`), focused on uploading images and animated GIFs to the built-in `240x135` TFT screen, with keymap, Fn layer, lighting, macro, and JSON backup utilities.
+Unofficial desktop tool for the **Ajazz x Nacodex MK87 Pro** (USB cable `0c45:8047`), focused on uploading images and animated GIFs to the built-in `240x135` TFT screen, with keymap, Fn layer, lighting, macro, and JSON backup utilities.
 
 ## What It Does
 
@@ -24,7 +24,19 @@ Unofficial Windows desktop tool for the **Ajazz x Nacodex MK87 Pro** (USB cable 
 
 Unknown devices are **refused by default**. Connecting an unlisted device requires an explicit *"untested device, use at your own risk"* confirmation, and screen uploads remain blocked for untested devices and 2.4G dongles.
 
-## Windows 10 Install
+## OS Support
+
+| OS | Status | Notes |
+| --- | --- | --- |
+| Windows 10 / 11 | **Tested by author (Windows 10 only)** | Verified on Windows 10 with real hardware over USB cable `0c45:8047`. Windows 11 is not directly tested by the author. |
+| Linux | **Untested** | Experimental; not tested on real hardware. Requires the udev rule below for non-root HID access. |
+| macOS | **Untested** | Experimental; not tested on real hardware. Requires **Input Monitoring** permission and Gatekeeper bypass for unsigned builds (see below). |
+
+> **Unsigned App Warning:** Release binaries are **not code-signed** (no Authenticode signature on Windows, no Apple Developer notarization on macOS). Windows SmartScreen or macOS Gatekeeper may warn or block execution on first launch. Always verify the release `SHA256SUMS.txt` checksum before running.
+
+## Install & Run
+
+### Windows 10 / 11 (from source)
 
 1. Install **Python 3.13** (from python.org, with `pip` enabled).
 2. Clone or download this repository and open PowerShell in the project folder:
@@ -34,6 +46,23 @@ python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 pip install -r requirements.txt
 ```
+
+### Linux (udev rule — untested)
+
+Without a udev rule, `hidapi` cannot open `/dev/hidraw*` as a normal user. Install the provided rule in `packaging/linux/99-ajazz.rules`:
+
+```bash
+sudo cp packaging/linux/99-ajazz.rules /etc/udev/rules.d/
+sudo udevadm control --reload-rules
+sudo udevadm trigger
+```
+
+Unplug and replug the keyboard USB cable after reloading udev rules.
+
+### macOS Notes (untested)
+
+- **Input Monitoring:** macOS restricts raw HID access (`IOHIDManager`) unless the app or terminal (e.g., Terminal.app / iTerm2, or the `.app` bundle) is granted permission under **System Settings → Privacy & Security → Input Monitoring**.
+- **Unsigned app:** Because the `.app` bundle is unsigned and unnotarized, macOS Gatekeeper may block it on first open. Inspect the `SHA256SUMS.txt` checksum, then allow it via **Privacy & Security → Open Anyway** if you choose to run it.
 
 ## How to Run
 

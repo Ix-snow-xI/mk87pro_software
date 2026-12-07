@@ -182,6 +182,88 @@ class TestReleaseRequirements(unittest.TestCase):
             with self.assertRaises(ValueError):
                 safe_read_image_frames(big_file)
 
+    def test_cross_platform_hid_macos_negative_interface_and_path_match(self) -> None:
+        from unittest.mock import patch
+        import sys
+        from src.devices import _resolve_default_devices_dir
+
+        desc_4104 = bytes.fromhex(
+            "0667ff0901a101"
+            "0961150026ff00750895408102"
+            "0963150026ff0075089608109102c0"
+        )
+        desc_64 = bytes.fromhex(
+            "0667ff0901a101"
+            "0961150026ff00750895408102"
+            "0963150026ff00750895409102c0"
+        )
+        fake_enum = [
+            {
+                "path": b"IOService:/wrong-ff67",
+                "vendor_id": 0x0C45,
+                "product_id": 0x8047,
+                "usage_page": 0xFF67,
+                "usage": 0x01,
+                "interface_number": -1,
+                "product_string": "MK87 Pro",
+            },
+            {
+                "path": b"IOService:/bulk-ff67-4104",
+                "vendor_id": 0x0C45,
+                "product_id": 0x8047,
+                "usage_page": 0xFF67,
+                "usage": 0x61,
+                "interface_number": -1,
+                "product_string": "MK87 Pro",
+            },
+            {
+                "path": b"IOService:/drv-ff68",
+                "vendor_id": 0x0C45,
+                "product_id": 0x8047,
+                "usage_page": 0xFF68,
+                "usage": 0x01,
+                "interface_number": -1,
+                "product_string": "MK87 Pro",
+            },
+        ]
+
+        class _FakeRawHidDevice:
+            def __init__(self) -> None:
+                self.opened_path: bytes = b""
+
+            def open_path(self, path: bytes) -> None:
+                self.opened_path = path
+
+            def set_nonblocking(self, _nb: bool) -> None:
+                pass
+
+            def get_report_descriptor(self) -> bytes:
+                return desc_4104 if self.opened_path == b"IOService:/bulk-ff67-4104" else desc_64
+
+            def close(self) -> None:
+                pass
+
+        with patch("hid.enumerate", return_value=fake_enum), patch("hid.device", side_effect=_FakeRawHidDevice):
+            drivers = find_driver_interfaces()
+            self.assertEqual(len(drivers), 1)
+            self.assertEqual(drivers[0]["path"], b"IOService:/drv-ff68")
+
+            transport, ep = open_tft_bulk_transport(0x0C45, 0x8047)
+            try:
+                self.assertEqual(ep.interface_number, -1)
+                self.assertEqual(ep.path, b"IOService:/bulk-ff67-4104")
+                self.assertEqual(transport.packet_size, 4104)
+                self.assertEqual(transport.interface_number, -1)
+            finally:
+                transport.close()
+
+        # Verify _MEIPASS bundled devices/ resolution for PyInstaller
+        with tempfile.TemporaryDirectory() as tmp:
+            bundled = Path(tmp) / "devices"
+            bundled.mkdir()
+            with patch.object(sys, "_MEIPASS", tmp, create=True):
+                self.assertEqual(_resolve_default_devices_dir(), bundled)
+
 
 if __name__ == "__main__":
     unittest.main()

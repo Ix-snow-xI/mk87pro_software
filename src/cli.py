@@ -217,9 +217,9 @@ def main(argv: Optional[list[str]] = None) -> int:
     transport, client, dev, info = connect_first_responding(logger=logger)
     try:
         print(
-            f"Connected: {dev['vendor_id']:04x}:{dev['product_id']:04x} "
-            f"iface={dev['interface_number']} up=0x{dev['usage_page']:04x} "
-            f"pkt={transport.packet_size}B prod={dev['product_string']!r}"
+            f"Connected: {dev.get('vendor_id', 0):04x}:{dev.get('product_id', 0):04x} "
+            f"iface={dev.get('interface_number', -1)} up=0x{dev.get('usage_page', 0) or 0:04x} "
+            f"pkt={transport.packet_size}B prod={dev.get('product_string', '')!r}"
         )
 
         if args.command == "tft-info":

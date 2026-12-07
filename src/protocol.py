@@ -364,6 +364,7 @@ class TftBulkEndpointInfo:
     chunk_payload_bytes: Optional[int]
     product_string: str
     descriptor_hex: str
+    path: bytes = b""
 
 
 @dataclass(frozen=True)
@@ -729,6 +730,16 @@ class HidTransport(Protocol):
     def close(self) -> None: ...
 
 
+def _hid_int(dev: dict, key: str, default: int = 0) -> int:
+    val = dev.get(key)
+    return int(val) if val is not None else default
+
+
+def _iface_sort_key(dev: dict) -> int:
+    iface = _hid_int(dev, "interface_number", -1)
+    return iface if iface >= 0 else 0xFFFF
+
+
 class RealHidTransport:
     """`hidapi` transport using Report ID 0 (prepends 0x00 on writes)."""
 
@@ -745,10 +756,10 @@ class RealHidTransport:
         if not matched:
             raise PermissionError("Refusing to open unknown HID path not present in hid.enumerate().")
         info = matched[0]
-        self.vid: int = int(info["vendor_id"])
-        self.pid: int = int(info["product_id"])
-        self.usage_page: int = int(info["usage_page"])
-        self.interface_number: int = int(info["interface_number"])
+        self.vid: int = _hid_int(info, "vendor_id")
+        self.pid: int = _hid_int(info, "product_id")
+        self.usage_page: int = _hid_int(info, "usage_page")
+        self.interface_number: int = _hid_int(info, "interface_number", -1)
         self._allowed_pids = tuple(allowed_pids)
         self._allowed_usage_pages = tuple(allowed_usage_pages)
         verify_hid_identity(
@@ -762,9 +773,12 @@ class RealHidTransport:
         self._dev = hid.device()
         self._dev.open_path(path)
         self._dev.set_nonblocking(False)
-        self.descriptor = (
-            bytes(self._dev.get_report_descriptor()) if hasattr(self._dev, "get_report_descriptor") else b""
-        )
+        try:
+            self.descriptor = (
+                bytes(self._dev.get_report_descriptor()) if hasattr(self._dev, "get_report_descriptor") else b""
+            )
+        except (OSError, ValueError):
+            self.descriptor = b""
         in_sz, out_sz = parse_report_sizes(self.descriptor)
         self.packet_size = packet_size or out_sz or in_sz or 32
 
@@ -1399,7 +1413,11 @@ def inspect_tft_bulk_endpoints(
     pid_set = set(pids)
     results: list[TftBulkEndpointInfo] = []
     for d in hid.enumerate():
-        if d["vendor_id"] != vid or d["product_id"] not in pid_set or d["usage_page"] != TFT_BULK_USAGE_PAGE:
+        if (
+            _hid_int(d, "vendor_id") != vid
+            or _hid_int(d, "product_id") not in pid_set
+            or _hid_int(d, "usage_page") != TFT_BULK_USAGE_PAGE
+        ):
             continue
         dev = hid.device()
         desc = b""
@@ -1408,8 +1426,13 @@ def inspect_tft_bulk_endpoints(
         try:
             dev.open_path(d["path"])
             if hasattr(dev, "get_report_descriptor"):
-                desc = bytes(dev.get_report_descriptor())
+                try:
+                    desc = bytes(dev.get_report_descriptor())
+                except (OSError, ValueError):
+                    desc = b""
             in_sz, out_sz = parse_report_sizes(desc)
+        except (OSError, ValueError):
+            continue
         finally:
             try:
                 dev.close()
@@ -1418,19 +1441,20 @@ def inspect_tft_bulk_endpoints(
         chunk_sz = (out_sz - HEADER_SIZE) if (out_sz is not None and out_sz > HEADER_SIZE) else None
         results.append(
             TftBulkEndpointInfo(
-                vendor_id=d["vendor_id"],
-                product_id=d["product_id"],
-                interface_number=d["interface_number"],
-                usage_page=d["usage_page"],
-                usage=d["usage"],
+                vendor_id=_hid_int(d, "vendor_id"),
+                product_id=_hid_int(d, "product_id"),
+                interface_number=_hid_int(d, "interface_number", -1),
+                usage_page=_hid_int(d, "usage_page"),
+                usage=_hid_int(d, "usage"),
                 input_report_bytes=in_sz,
                 output_report_bytes=out_sz,
                 chunk_payload_bytes=chunk_sz,
                 product_string=d.get("product_string") or "",
                 descriptor_hex=desc.hex(),
+                path=d.get("path") or b"",
             )
         )
-    results.sort(key=lambda e: (e.product_id, e.interface_number))
+    results.sort(key=lambda e: (e.product_id, e.interface_number if e.interface_number >= 0 else 0xFFFF))
     return results
 
 
@@ -1544,22 +1568,40 @@ def open_tft_bulk_transport(
     )
     import hid
 
-    for d in hid.enumerate():
-        if (
-            d["vendor_id"] == ep.vendor_id
-            and d["product_id"] == ep.product_id
-            and d["interface_number"] == ep.interface_number
-            and d["usage_page"] == ep.usage_page
-        ):
-            return (
-                RealHidTransport(
-                    d["path"],
-                    packet_size=report_size,
-                    allowed_pids=(target_pid,),
-                    allowed_usage_pages=(ep.usage_page,),
-                ),
-                ep,
-            )
+    all_hid = hid.enumerate()
+    target_dev: Optional[dict] = None
+    if ep.path:
+        for d in all_hid:
+            if (
+                d.get("path") == ep.path
+                and _hid_int(d, "vendor_id") == ep.vendor_id
+                and _hid_int(d, "product_id") == ep.product_id
+                and _hid_int(d, "usage_page") == ep.usage_page
+            ):
+                target_dev = d
+                break
+    if target_dev is None:
+        for d in all_hid:
+            d_iface = _hid_int(d, "interface_number", -1)
+            iface_ok = True if (ep.interface_number < 0 or d_iface < 0) else (d_iface == ep.interface_number)
+            if (
+                _hid_int(d, "vendor_id") == ep.vendor_id
+                and _hid_int(d, "product_id") == ep.product_id
+                and _hid_int(d, "usage_page") == ep.usage_page
+                and iface_ok
+            ):
+                target_dev = d
+                break
+    if target_dev is not None:
+        return (
+            RealHidTransport(
+                target_dev["path"],
+                packet_size=report_size,
+                allowed_pids=(target_pid,),
+                allowed_usage_pages=(ep.usage_page,),
+            ),
+            ep,
+        )
     raise RuntimeError("Matched TFT bulk HID interface disappeared before opening.")
 
 
@@ -1676,30 +1718,32 @@ def find_driver_interfaces(
         matches = [
             d
             for d in all_hid
-            if d["vendor_id"] == vid and d["product_id"] in pid_rank and d["usage_page"] in pages
+            if _hid_int(d, "vendor_id") == vid
+            and _hid_int(d, "product_id") in pid_rank
+            and _hid_int(d, "usage_page") in pages
         ]
-        matches.sort(key=lambda d: (pid_rank[d["product_id"]], d["interface_number"]))
+        matches.sort(key=lambda d: (pid_rank[_hid_int(d, "product_id")], _iface_sort_key(d)))
         return matches
 
     profile_map = {(p.vid, p.pid): p for p in loaded}
     known_matches = [
         d
         for d in all_hid
-        if (d["vendor_id"], d["product_id"]) in profile_map
-        and d["usage_page"] in profile_map[(d["vendor_id"], d["product_id"])].driver_usage_pages
+        if (_hid_int(d, "vendor_id"), _hid_int(d, "product_id")) in profile_map
+        and _hid_int(d, "usage_page") in profile_map[(_hid_int(d, "vendor_id"), _hid_int(d, "product_id"))].driver_usage_pages
     ]
     if known_matches:
-        known_matches.sort(key=lambda d: (d["vendor_id"], d["product_id"], d["interface_number"]))
+        known_matches.sort(key=lambda d: (_hid_int(d, "vendor_id"), _hid_int(d, "product_id"), _iface_sort_key(d)))
         return known_matches
 
     if not allow_untested:
         vendor_candidates = [
             d
             for d in all_hid
-            if d["vendor_id"] == VENDOR_ID and d["usage_page"] >= 0xFF00
+            if _hid_int(d, "vendor_id") == VENDOR_ID and _hid_int(d, "usage_page") >= 0xFF00
         ]
         if vendor_candidates:
-            seen = sorted({(d["vendor_id"], d["product_id"], d.get("product_string", "")) for d in vendor_candidates})
+            seen = sorted({(_hid_int(d, "vendor_id"), _hid_int(d, "product_id"), d.get("product_string", "")) for d in vendor_candidates})
             desc = ", ".join(f"{v:04x}:{p:04x} ({name or 'unknown'})" for v, p, name in seen)
             raise UntestedDeviceError(
                 f"Untested device detected: {desc}. Not in devices/ and refused by default.",
@@ -1710,9 +1754,9 @@ def find_driver_interfaces(
     untested_matches = [
         d
         for d in all_hid
-        if d["vendor_id"] == VENDOR_ID and d["usage_page"] >= 0xFF00
+        if _hid_int(d, "vendor_id") == VENDOR_ID and _hid_int(d, "usage_page") >= 0xFF00
     ]
-    untested_matches.sort(key=lambda d: (d["product_id"], d["interface_number"]))
+    untested_matches.sort(key=lambda d: (_hid_int(d, "product_id"), _iface_sort_key(d)))
     return untested_matches
 
 

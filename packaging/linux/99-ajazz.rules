@@ -1,0 +1,3 @@
+# Ajazz x Nacodex MK87 Pro (USB cable 0c45:8047)
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="0c45", ATTRS{idProduct}=="8047", MODE="0660", TAG+="uaccess"
+SUBSYSTEM=="usb", ATTR{idVendor}=="0c45", ATTR{idProduct}=="8047", MODE="0660", TAG+="uaccess"

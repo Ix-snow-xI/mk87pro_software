@@ -36,14 +36,16 @@ def enumerate_vendor_interfaces(vid: int = VENDOR_ID, pid: Optional[int] = None)
     devices = [
         d
         for d in hid.enumerate()
-        if d["vendor_id"] == vid and d["product_id"] in pid_rank and d["usage_page"] >= 0xFF00
+        if d.get("vendor_id") == vid
+        and d.get("product_id") in pid_rank
+        and (d.get("usage_page") or 0) >= 0xFF00
     ]
     devices.sort(
         key=lambda d: (
             pid_rank[d["product_id"]],
-            0 if d["usage_page"] in DRIVER_USAGE_PAGES else 1,
-            d["interface_number"],
-            d["usage_page"],
+            0 if (d.get("usage_page") or 0) in DRIVER_USAGE_PAGES else 1,
+            d["interface_number"] if d.get("interface_number") is not None and d["interface_number"] >= 0 else 0xFFFF,
+            d.get("usage_page") or 0,
         )
     )
     return devices
@@ -161,10 +163,10 @@ def main(argv: Optional[list[str]] = None) -> int:
     probe_targets: list[tuple[dict, list[int]]] = []
     for d in devs:
         in_sz, out_sz, desc = inspect_interface_sizes(d["path"])
-        driver_match = "driver-match" if d["usage_page"] in DRIVER_USAGE_PAGES else "non-driver"
+        driver_match = "driver-match" if (d.get("usage_page") or 0) in DRIVER_USAGE_PAGES else "non-driver"
         print(
-            f"  iface={d['interface_number']} usage_page=0x{d['usage_page']:04x} usage=0x{d['usage']:02x} "
-            f"[{driver_match}] in={in_sz}B out={out_sz}B prod={d['product_string']!r}"
+            f"  iface={d.get('interface_number', -1)} usage_page=0x{d.get('usage_page') or 0:04x} usage=0x{d.get('usage') or 0:02x} "
+            f"[{driver_match}] in={in_sz}B out={out_sz}B prod={d.get('product_string', '')!r}"
         )
         if out_sz is None:
             print("    -> input-only, skipping write probe")
@@ -189,7 +191,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         for d, sizes in probe_targets:
             for sz in sizes:
                 print(
-                    f"\nProbing iface={d['interface_number']} (0x{d['usage_page']:04x}/0x{d['usage']:02x}) "
+                    f"\nProbing iface={d.get('interface_number', -1)} (0x{d.get('usage_page') or 0:04x}/0x{d.get('usage') or 0:02x}) "
                     f"pkt_size={sz}B ..."
                 )
                 info, unexpected, err = probe_once(
@@ -227,8 +229,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         return 2
 
     print(
-        f"\nSUCCESS on iface={matched_dev['interface_number']} "
-        f"(usage_page=0x{matched_dev['usage_page']:04x}, pkt_size={matched_size}B)"
+        f"\nSUCCESS on iface={matched_dev.get('interface_number', -1)} "
+        f"(usage_page=0x{matched_dev.get('usage_page') or 0:04x}, pkt_size={matched_size}B)"
     )
     print(format_device_info(matched_info))
 

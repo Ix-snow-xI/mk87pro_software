@@ -5,9 +5,20 @@ from __future__ import annotations
 from dataclasses import dataclass
 import json
 from pathlib import Path
+import sys
 from typing import Optional, Sequence
 
-DEFAULT_DEVICES_DIR = Path(__file__).resolve().parent.parent / "devices"
+
+def _resolve_default_devices_dir() -> Path:
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        bundled = Path(meipass) / "devices"
+        if bundled.is_dir():
+            return bundled
+    return Path(__file__).resolve().parent.parent / "devices"
+
+
+DEFAULT_DEVICES_DIR = _resolve_default_devices_dir()
 DONGLE_PIDS = frozenset({0xFEFE})
 
 
