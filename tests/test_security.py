@@ -9,8 +9,8 @@ import unittest
 from unittest.mock import patch
 import warnings
 
-from mk87pro.backup import validate_backup_dict
-from mk87pro.protocol import (
+from src.backup import validate_backup_dict
+from src.protocol import (
     DONGLE_PRODUCT_ID,
     DRIVER_USAGE_PAGES,
     FakeHidTransport,
@@ -85,7 +85,14 @@ class TestSecurityRequirements(unittest.TestCase):
 
     def test_hid_vid_pid_and_interface_checked_before_opening(self) -> None:
         verify_hid_identity(VENDOR_ID, USB_PRODUCT_ID, TFT_BULK_USAGE_PAGE)
-        verify_hid_identity(VENDOR_ID, DONGLE_PRODUCT_ID, DRIVER_USAGE_PAGES[0])
+        with self.assertRaises(PermissionError):
+            verify_hid_identity(VENDOR_ID, DONGLE_PRODUCT_ID, DRIVER_USAGE_PAGES[0])
+        verify_hid_identity(
+            VENDOR_ID,
+            DONGLE_PRODUCT_ID,
+            DRIVER_USAGE_PAGES[0],
+            allowed_pids=(USB_PRODUCT_ID, DONGLE_PRODUCT_ID),
+        )
 
         with self.assertRaises(PermissionError):
             verify_hid_identity(0x1234, USB_PRODUCT_ID, TFT_BULK_USAGE_PAGE)
@@ -110,7 +117,7 @@ class TestSecurityRequirements(unittest.TestCase):
     def test_safe_image_loader_limits_and_gif_stop(self) -> None:
         from PySide6.QtGui import QImage
         from PySide6.QtWidgets import QApplication
-        from mk87pro.ui.tft_widget import safe_read_image_frames
+        from src.ui.tft_widget import safe_read_image_frames
         from tests.test_ui import TestDesktopUI
 
         _app = QApplication.instance() or QApplication([])
@@ -129,18 +136,22 @@ class TestSecurityRequirements(unittest.TestCase):
             with self.assertRaises(ValueError):
                 safe_read_image_frames(big)
 
-            # Over 40M pixels (10000 x 5000 = 50M) via mocked QImageReader.size
+            # Over 40M pixels (10000 x 5000 = 50M) via Pillow Image.DecompressionBombError
             png = tmp_dir / "ok.png"
             QImage(8, 8, QImage.Format.Format_RGB888).save(str(png))
-            from PySide6.QtCore import QSize
+            from PIL import Image
 
-            with patch("PySide6.QtGui.QImageReader.size", return_value=QSize(10000, 5000)):
-                with self.assertRaises(ValueError):
+            with patch.object(Image.Image, "size", new_callable=lambda: property(lambda self: (10000, 5000))):
+                with self.assertRaises((ValueError, Image.DecompressionBombWarning)):
                     safe_read_image_frames(png)
 
             # Decompression-bomb warning treated as error
-            with patch("PySide6.QtGui.QImageReader.read", side_effect=lambda: warnings.warn("bomb", UserWarning)):
-                with self.assertRaises(UserWarning):
+            def _warn_bomb(*_a, **_kw):
+                warnings.warn("bomb", Image.DecompressionBombWarning)
+                raise AssertionError("should have raised on warning")
+
+            with patch("PIL.Image.open", side_effect=_warn_bomb):
+                with self.assertRaises(Image.DecompressionBombWarning):
                     safe_read_image_frames(png)
 
             # Stop reading GIF frames at tftMaxFrames=2
@@ -152,8 +163,8 @@ class TestSecurityRequirements(unittest.TestCase):
 
     def test_last_screen_save_validate_and_restore_button(self) -> None:
         from PySide6.QtWidgets import QApplication
-        from mk87pro.ui.main_window import MainWindow
-        from mk87pro.ui.tft_widget import load_last_tft_payload
+        from src.ui.main_window import MainWindow
+        from src.ui.tft_widget import load_last_tft_payload
 
         app = QApplication.instance() or QApplication([])
         win = MainWindow(demo_mode=True, auto_connect=False)
@@ -198,7 +209,7 @@ class TestSecurityRequirements(unittest.TestCase):
     def test_no_banned_imports_or_calls_in_package(self) -> None:
         banned_modules = {"subprocess", "pickle", "urllib", "requests", "socket", "http", "ftplib", "telnetlib"}
         banned_calls = {"eval", "exec"}
-        pkg_root = Path(__file__).resolve().parent.parent / "mk87pro"
+        pkg_root = Path(__file__).resolve().parent.parent / "src"
         for py_file in pkg_root.rglob("*.py"):
             tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
             for node in ast.walk(tree):

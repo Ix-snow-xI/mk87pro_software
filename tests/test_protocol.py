@@ -7,11 +7,11 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from mk87pro.backup import diff_configs, load_backup, save_backup
-from mk87pro.configs import DEFAULT_BUNDLE_PATH, load_dongle_configs, match_dongle_config
-from mk87pro.layout import MK87_PRO_ROWS, SLOT_TO_KEYDEF, describe_key_slot, format_layout_table
-from mk87pro.profiles import ProfileStore
-from mk87pro.protocol import (
+from src.backup import diff_configs, load_backup, save_backup
+from src.configs import DEFAULT_BUNDLE_PATH, load_dongle_configs, match_dongle_config
+from src.layout import MK87_PRO_ROWS, SLOT_TO_KEYDEF, describe_key_slot, format_layout_table
+from src.profiles import ProfileStore
+from src.protocol import (
     Cmd,
     CustomLedEntry,
     FakeHidTransport,

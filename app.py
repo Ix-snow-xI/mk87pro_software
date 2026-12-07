@@ -7,7 +7,7 @@ import sys
 
 from PySide6.QtWidgets import QApplication
 
-from mk87pro.ui.main_window import MainWindow
+from src.ui.main_window import MainWindow
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -14,7 +14,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 class TestDesktopUI(unittest.TestCase):
     def test_main_window_demo_mode_workflows(self) -> None:
         from PySide6.QtWidgets import QApplication
-        from mk87pro.ui.main_window import MainWindow
+        from src.ui.main_window import MainWindow
 
         app = QApplication.instance() or QApplication([])
         win = MainWindow(demo_mode=True, auto_connect=False)
@@ -125,8 +125,8 @@ class TestDesktopUI(unittest.TestCase):
 
     def test_tft_gif_upload_and_frame_limit(self) -> None:
         from PySide6.QtWidgets import QApplication
-        from mk87pro.ui.main_window import MainWindow
-        from mk87pro.protocol import build_tft_user_animation_packets
+        from src.ui.main_window import MainWindow
+        from src.protocol import build_tft_user_animation_packets
 
         app = QApplication.instance() or QApplication([])
         win = MainWindow(demo_mode=True, auto_connect=False)

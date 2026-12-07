@@ -1,0 +1,28 @@
+{
+  "id": "mk87_pro_usb",
+  "name": "Ajazz x Nacodex MK87 Pro (USB Cable)",
+  "vid": "0x0c45",
+  "pid": "0x8047",
+  "connection_type": "usb",
+  "tested": true,
+  "tft_upload_allowed": true,
+  "screen": {
+    "width": 240,
+    "height": 135,
+    "color_byte_order": "little",
+    "chunk_size": 4096
+  },
+  "hid": {
+    "driver_usage_pages": [
+      "0xff68",
+      "0xff80",
+      "0xff60",
+      "0xff00",
+      "0xff01",
+      "0xff1b"
+    ],
+    "tft_bulk_usage_page": "0xff67",
+    "tft_bulk_report_size": 4104
+  },
+  "notes": "Verified on hardware by author over USB cable."
+}
