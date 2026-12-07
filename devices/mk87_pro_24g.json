@@ -1,0 +1,28 @@
+{
+  "id": "mk87_pro_24g",
+  "name": "Ajazz x Nacodex MK87 Pro (2.4G Dongle)",
+  "vid": "0x0c45",
+  "pid": "0xfefe",
+  "connection_type": "2.4g",
+  "tested": false,
+  "tft_upload_allowed": false,
+  "screen": {
+    "width": 240,
+    "height": 135,
+    "color_byte_order": "little",
+    "chunk_size": 4096
+  },
+  "hid": {
+    "driver_usage_pages": [
+      "0xff68",
+      "0xff80",
+      "0xff60",
+      "0xff00",
+      "0xff01",
+      "0xff1b"
+    ],
+    "tft_bulk_usage_page": "0xff67",
+    "tft_bulk_report_size": 4104
+  },
+  "notes": "2.4G wireless dongle (0c45:fefe). TFT screen uploads are blocked over 2.4G."
+}

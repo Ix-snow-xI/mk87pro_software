@@ -132,4 +132,10 @@ def get_default_profile(devices_dir: Optional[Path] = None) -> DeviceProfile:
     profiles = load_device_profiles(devices_dir)
     if not profiles:
         raise FileNotFoundError(f"No device JSON profiles found in {devices_dir or DEFAULT_DEVICES_DIR}")
+    for prof in profiles:
+        if not prof.is_dongle and prof.tested:
+            return prof
+    for prof in profiles:
+        if not prof.is_dongle:
+            return prof
     return profiles[0]

@@ -31,7 +31,7 @@ VENDOR_ID = _DEFAULT_PROFILE.vid
 USB_PRODUCT_ID = _DEFAULT_PROFILE.pid
 DONGLE_PRODUCT_ID = 0xFEFE
 PRODUCT_ID = DONGLE_PRODUCT_ID  # backwards-compatible alias
-KNOWN_PRODUCT_IDS = tuple((p.pid for p in load_device_profiles())) or (USB_PRODUCT_ID,)
+KNOWN_PRODUCT_IDS = tuple((p.pid for p in load_device_profiles() if not p.is_dongle)) or (USB_PRODUCT_ID,)
 
 DRIVER_USAGE_PAGES = _DEFAULT_PROFILE.driver_usage_pages
 TFT_BULK_USAGE_PAGE = _DEFAULT_PROFILE.tft_bulk_usage_page

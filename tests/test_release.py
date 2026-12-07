@@ -70,6 +70,12 @@ class TestReleaseRequirements(unittest.TestCase):
         self.assertTrue(mk87.tested)
         self.assertTrue(mk87.tft_upload_allowed)
 
+        dongle = find_device_profile(0x0C45, 0xFEFE, profiles)
+        self.assertIsNotNone(dongle)
+        assert dongle is not None
+        self.assertTrue(dongle.is_dongle)
+        self.assertFalse(dongle.tft_upload_allowed)
+
         # 2.4G dongle stays blocked for TFT uploads
         with self.assertRaises(PermissionError):
             open_tft_bulk_transport(0x0C45, 0xFEFE)
