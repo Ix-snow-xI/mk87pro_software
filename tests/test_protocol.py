@@ -21,14 +21,23 @@ from mk87pro.protocol import (
     PacketLogger,
     ProtocolClient,
     ProtocolTimeoutError,
+    TftBulkEndpointInfo,
+    TftUploadCancelled,
     build_request,
+    build_tft_frame_table,
+    build_tft_user_animation_packets,
     classify_async_packet,
     decode_device_info,
+    decode_game_mode,
     encode_led_effect,
     encode_macros,
+    encode_tft_datetime,
     format_bcd_version,
     parse_reply,
     parse_report_sizes,
+    resolve_tft_status,
+    rgb565_pixel,
+    upload_tft_user_animation,
 )
 
 
@@ -56,7 +65,12 @@ def _make_fake_keyboard_responder(packet_size: int = 64):
 
     fn_buf = bytearray(key_buf)
     fn_buf[33 * 4 : 33 * 4 + 4] = bytes((13, 0, 0, 2))  # Fn+Q = BT1
+    fn_buf[67 * 4 : 67 * 4 + 4] = bytes((13, 0, 0, 0x54))  # Fn+C = Screen Chinese
+    fn_buf[68 * 4 : 68 * 4 + 4] = bytes((13, 0, 0, 0x55))  # Fn+V = Screen English
     fn_buf[83 * 4 : 83 * 4 + 4] = bytes((13, 0, 0, 1))  # Fn+Space = FactoryReset
+    fn_buf[103 * 4 : 103 * 4 + 4] = bytes((13, 0, 0, 0x27))  # Fn+Ins = Screen Off/On
+    fn_buf[104 * 4 : 104 * 4 + 4] = bytes((13, 0, 0, 0x3F))  # Fn+Home = GIF Mode
+    fn_buf[107 * 4 : 107 * 4 + 4] = bytes((13, 0, 0, 0x8A))  # Fn+End = Under-Screen LED
 
     custom_led = bytearray(512)
     custom_led[0:4] = bytes((0, 0, 255, 255))
@@ -312,6 +326,152 @@ class TestProtocol(unittest.TestCase):
         self.assertEqual(classify_async_packet(bytes([0x55, 0xFC, 0x06])), "24g_sleep")
         self.assertEqual(classify_async_packet(bytes([0xA6, 0xFF, 0x01])), "24g_wake")
         self.assertIsNone(classify_async_packet(bytes([0x55, 0x10, 0x30])))
+
+    def test_tft_read_only_status_and_descriptor_4104(self) -> None:
+        # 2-byte Report Count (0x96 0x08 0x10 = 4104 bytes) on usage page 0xFF67
+        desc_4104 = bytes.fromhex(
+            "0667ff0961a101"
+            "0962150026ff00750895408102"
+            "0963150026ff0075089608109102c0"
+        )
+        self.assertEqual(parse_report_sizes(desc_4104), (64, 4104))
+
+        transport = FakeHidTransport(packet_size=64, responder=_make_fake_keyboard_responder(64))
+        client = ProtocolClient(transport)
+        ep = TftBulkEndpointInfo(
+            vendor_id=0x0C45,
+            product_id=0x8047,
+            interface_number=3,
+            usage_page=0xFF67,
+            usage=0x61,
+            input_report_bytes=64,
+            output_report_bytes=4104,
+            chunk_payload_bytes=4096,
+            product_string="AJAZZ KEYBOARD",
+            descriptor_hex=desc_4104.hex(),
+        )
+        tft = client.get_tft_status(bulk_endpoint=ep, timeout_ms=50)
+        self.assertTrue(tft.present)
+        self.assertEqual((tft.width, tft.height), (240, 135))
+        self.assertEqual(tft.bytes_per_frame, 64_800)
+        self.assertEqual(tft.max_frames, 140)
+        self.assertEqual(tft.max_stream_bytes, 256 + 140 * 64_800)
+        self.assertEqual(tft.pixel_format, "rgb565_le")
+        self.assertEqual(tft.color_byte_order, 0)
+        self.assertEqual(tft.tft_direction, 0)
+        self.assertEqual(tft.display_time, 0)
+        self.assertFalse(tft.can_read_pixels)
+        self.assertEqual([b.func_id for b in tft.fn_screen_bindings], [84, 85, 39, 63, 138])
+        # Verify strictly read-only commands were sent (0x10, 0x11, 0x16)
+        self.assertTrue(all(pkt[1] in (Cmd.GET_DEVICE_INFO, Cmd.GET_GAME_MODE, Cmd.GET_FN_KEY) for pkt in transport.sent))
+
+        # Verify portrait swap (tftDirection=1, tftColorByteOrder=1) and absent screen (tftDirection=255)
+        raw_portrait = bytearray(_make_captured_device_info_payload())
+        raw_portrait[28] = 1
+        raw_portrait[35] = 1
+        gm = decode_game_mode(bytes.fromhex("00 00 00 05 02 00 00 0a") + bytes(48))
+        st_p = resolve_tft_status(decode_device_info(bytes(raw_portrait)), gm, [])
+        self.assertTrue(st_p.present)
+        self.assertEqual((st_p.width, st_p.height), (135, 240))
+        self.assertEqual(st_p.pixel_format, "rgb565_be")
+        self.assertEqual(st_p.display_time, 10)
+
+        raw_none = bytearray(_make_captured_device_info_payload())
+        raw_none[28] = 0xFF
+        st_none = resolve_tft_status(decode_device_info(bytes(raw_none)), gm, [])
+        self.assertFalse(st_none.present)
+        self.assertEqual((st_none.width, st_none.height, st_none.max_stream_bytes), (0, 0, 0))
+
+        if DEFAULT_BUNDLE_PATH.exists():
+            for pid, prod_str, has_route in ((0x8047, "AJAZZ KEYBOARD", True), (0xFEFE, "2.4G Dongle", False)):
+                cfgs = load_dongle_configs(DEFAULT_BUNDLE_PATH, vendor_id=0x0C45, product_id=pid)
+                matched = match_dongle_config(cfgs, 0x0C45, pid, prod_str, 1, 18)
+                assert matched is not None and matched.tft_config is not None
+                self.assertEqual(matched.tft_config.name, "AK980_PRO")
+                self.assertEqual(matched.tft_config.localforage_key, "w240h135")
+                self.assertEqual((matched.tft_config.width, matched.tft_config.height), (240, 135))
+                self.assertEqual("tft" in matched.routes, has_route)
+
+    def test_tft_upload_packets_dry_run_ack_and_timeout(self) -> None:
+        from datetime import datetime
+
+        # Verified solid colour (0, 66, 65) = 0x0208 -> little-endian "08 02"
+        px = rgb565_pixel(0, 66, 65)
+        self.assertEqual(px, b"\x08\x02")
+        self.assertEqual(rgb565_pixel(0, 66, 65, big_endian=True), b"\x02\x08")
+
+        tbl = build_tft_frame_table([0])
+        self.assertEqual(len(tbl), 256)
+        self.assertEqual(tbl[:4], b"\x01\x00\xff\xff")
+        self.assertTrue(all(b == 0xFF for b in tbl[2:]))
+
+        payload = tbl + px * (240 * 135)
+        self.assertEqual(len(payload), 65_056)
+        packets = build_tft_user_animation_packets(payload)
+        self.assertEqual(len(packets), 16)
+        self.assertTrue(all(len(p) == 4104 for p in packets))
+        self.assertEqual(packets[0][:16], bytes.fromhex("aa 50 00 00 10 00 50 06 01 00 ff ff ff ff ff ff"))
+        self.assertEqual(packets[1][:16], bytes.fromhex("aa 50 01 00 10 00 50 06 08 02 08 02 08 02 08 02"))
+        self.assertEqual(packets[15][:8], bytes.fromhex("aa 50 0f 00 10 00 50 06"))
+        # Last packet has 3616 payload bytes + 480 zero-pad bytes
+        self.assertEqual(packets[15][-480:], bytes(480))
+
+        # Dry-run sends 0 packets
+        dry_transport = FakeHidTransport(packet_size=4104)
+        dry_logger = PacketLogger()
+        planned = upload_tft_user_animation(dry_transport, payload, logger=dry_logger, dry_run=True)
+        self.assertEqual(len(planned), 16)
+        self.assertEqual(dry_transport.sent, [])
+        self.assertEqual(len(dry_logger.entries), 16)
+        self.assertTrue(all(e.direction == "DRY_TX" for e in dry_logger.entries))
+
+        # Real send with 55 41 ACKs
+        def ack_responder(req: bytes) -> bytes:
+            return bytes((0x55, 0x41, req[2], req[3], req[4], req[5], 0, 0)) + bytes(56)
+
+        ok_transport = FakeHidTransport(packet_size=4104, responder=ack_responder)
+        progress_steps: list[tuple[int, int]] = []
+        with tempfile.TemporaryDirectory() as tmp:
+            log_file = Path(tmp) / "tft.log"
+            ok_logger = PacketLogger(log_path=log_file)
+            upload_tft_user_animation(
+                ok_transport,
+                payload,
+                logger=ok_logger,
+                timeout_ms=50,
+                max_retries=1,
+                dry_run=False,
+                on_progress=lambda cur, tot: progress_steps.append((cur, tot)),
+            )
+            log_text = log_file.read_text(encoding="utf-8")
+            self.assertIn("(4104B) aa 50 00 00 10 00 50 06", log_text)
+            self.assertIn("(64B) 55 41", log_text)
+
+        self.assertEqual(len(ok_transport.sent), 16)
+        self.assertEqual(progress_steps[-1], (16, 16))
+
+        # Missing ACK stops immediately after retries (never loops forever)
+        no_ack_transport = FakeHidTransport(packet_size=4104, responder=lambda _: None)
+        with self.assertRaises(ProtocolTimeoutError):
+            upload_tft_user_animation(no_ack_transport, payload, timeout_ms=10, max_retries=1, dry_run=False)
+        self.assertEqual(len(no_ack_transport.sent), 2)
+
+        # Cancel mid-stream stops before sending remaining packets
+        cancel_transport = FakeHidTransport(packet_size=4104, responder=ack_responder)
+        with self.assertRaises(TftUploadCancelled):
+            upload_tft_user_animation(
+                cancel_transport,
+                payload,
+                timeout_ms=10,
+                dry_run=False,
+                cancel_check=lambda: len(cancel_transport.sent) >= 2,
+            )
+        self.assertEqual(len(cancel_transport.sent), 2)
+
+        # Clock sync payload (Sun=0..Sat=6)
+        # 2026-12-07 is Monday -> weekday_sun0 = 1
+        clk = encode_tft_datetime(datetime(2026, 12, 7, 14, 30, 5))
+        self.assertEqual(clk, bytes((0x5A, 0x01, 0x5A, 26, 12, 7, 14, 30, 5, 1)))
 
 
 if __name__ == "__main__":

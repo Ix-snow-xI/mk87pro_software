@@ -19,10 +19,14 @@ from mk87pro.layout import (
 )
 from mk87pro.profiles import ProfileStore
 from mk87pro.protocol import (
+    MK87_PRO_TFT_BASE_HEIGHT,
+    MK87_PRO_TFT_BASE_WIDTH,
     FullConfigDump,
     KeySlot,
     PacketLogger,
+    TftScreenStatus,
     connect_first_responding,
+    inspect_tft_bulk_endpoints,
 )
 
 
@@ -110,12 +114,49 @@ def _print_dry_run_packets(packets: list[bytes]) -> None:
         print(f"  [{idx:02d}] {pkt.hex(' ')}")
 
 
+def format_tft_status(status: TftScreenStatus) -> str:
+    dir_labels = {0: "landscape (0)", 1: "portrait-swapped (1)", 255: "not installed (255)"}
+    order_labels = {0: "little-endian [lo, hi] (0)", 1: "big-endian [hi, lo] (1)"}
+    lines = [
+        "=== Read-Only TFT Screen Status ===",
+        f"  Screen present    : {status.present}",
+        f"  Resolution        : {status.width} x {status.height} px  ({status.bytes_per_frame:,} B/frame)",
+        f"  Direction         : {dir_labels.get(status.tft_direction, status.tft_direction)}",
+        f"  Pixel format      : {status.pixel_format}  (byte order: {order_labels.get(status.color_byte_order, status.color_byte_order)})",
+        f"  Max frames        : {status.max_frames}  (max stream: {status.max_stream_bytes:,} B incl. 256B RB header)",
+        f"  Display timeout   : {status.display_time} (GET_GAME_MODE byte[7])",
+        f"  External version  : {status.external_version or '0.00'}",
+        f"  Pixel read-back   : {'supported' if status.can_read_pixels else 'NOT SUPPORTED by firmware protocol (no GET_TFT_* command in lX)'}",
+    ]
+    if status.bulk_endpoint is not None:
+        ep = status.bulk_endpoint
+        lines.append(
+            f"  USB bulk endpoint : {ep.vendor_id:04x}:{ep.product_id:04x} iface={ep.interface_number} "
+            f"usage_page=0x{ep.usage_page:04x} usage=0x{ep.usage:02x} "
+            f"in={ep.input_report_bytes}B out={ep.output_report_bytes}B (payload={ep.chunk_payload_bytes}B/pkt)"
+        )
+    else:
+        lines.append("  USB bulk endpoint : NOT PRESENT (0xFF67 bulk interface is only exposed over USB cable 0c45:8047)")
+    lines.append("  Fn screen keys    :")
+    if not status.fn_screen_bindings:
+        lines.append("    (none mapped in current Fn layer)")
+    else:
+        for b in status.fn_screen_bindings:
+            kd = SLOT_TO_KEYDEF.get(b.slot)
+            key_lbl = f"Fn+{kd.label}" if kd else f"Fn+slot{b.slot}"
+            lines.append(f"    {key_lbl:<12} (slot {b.slot:3d}) -> FUNC {b.func_id:3d} ({b.raw_bytes.hex(' ')}): {b.description}")
+    return "\n".join(lines)
+
+
 def main(argv: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Ajazz / Nacodex MK87 Pro configurator CLI")
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_dump = sub.add_parser("dump", help="Read full configuration and print MK87 Pro layout")
     p_dump.add_argument("--log", type=Path, default=None)
+
+    p_tft = sub.add_parser("tft-info", help="Read-only TFT screen capabilities, Fn shortcuts, and USB bulk descriptor check")
+    p_tft.add_argument("--log", type=Path, default=None)
 
     p_bak = sub.add_parser("backup", help="Dump full config to JSON, re-read device, and verify round-trip match")
     p_bak.add_argument("--out", type=Path, default=None)
@@ -180,6 +221,30 @@ def main(argv: Optional[list[str]] = None) -> int:
             f"iface={dev['interface_number']} up=0x{dev['usage_page']:04x} "
             f"pkt={transport.packet_size}B prod={dev['product_string']!r}"
         )
+
+        if args.command == "tft-info":
+            cfgs = load_dongle_configs(DEFAULT_BUNDLE_PATH, vendor_id=dev["vendor_id"], product_id=dev["product_id"])
+            matched = match_dongle_config(
+                cfgs, dev["vendor_id"], dev["product_id"], dev.get("product_string", ""), info.manufacturer, info.product
+            )
+            base_w = MK87_PRO_TFT_BASE_WIDTH
+            base_h = MK87_PRO_TFT_BASE_HEIGHT
+            if matched and matched.tft_config is not None:
+                tc = matched.tft_config
+                base_w, base_h = tc.width, tc.height
+                tft_route_enabled = "tft" in matched.routes
+                print(
+                    f"Matched config: {matched.filename} -> tftConfig(name={tc.name!r}, "
+                    f"key={tc.localforage_key!r}, {tc.width}x{tc.height}, builtInCount={tc.built_in_count}, "
+                    f"tftRouteInWebDriver={tft_route_enabled})"
+                )
+            bulk_eps = inspect_tft_bulk_endpoints(vid=dev["vendor_id"], pids=(dev["product_id"],))
+            bulk_ep = bulk_eps[0] if bulk_eps else None
+            status = client.get_tft_status(base_width=base_w, base_height=base_h, bulk_endpoint=bulk_ep)
+            print()
+            print(format_tft_status(status))
+            print(f"\nPacket log: {log_path}")
+            return 0
 
         if args.command == "dump":
             cfgs = load_dongle_configs(DEFAULT_BUNDLE_PATH, vendor_id=dev["vendor_id"], product_id=dev["product_id"])

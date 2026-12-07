@@ -24,6 +24,22 @@ KNOWN_PRODUCT_IDS = (USB_PRODUCT_ID, DONGLE_PRODUCT_ID)
 
 # Usage pages accepted by `ue()` in layout-classic-7emdNSzZ.js
 DRIVER_USAGE_PAGES = (0xFF68, 0xFF80, 0xFF60, 0xFF00, 0xFF01, 0xFF1B)
+# Bulk TFT transfer usage page opened by `rX(productId, 65383)` in layout-classic-7emdNSzZ.js
+TFT_BULK_USAGE_PAGE = 0xFF67
+TFT_BULK_REPORT_SIZE = 4104
+TFT_BULK_CHUNK_SIZE = TFT_BULK_REPORT_SIZE - 8  # 4096 bytes
+MK87_PRO_TFT_BASE_WIDTH = 240
+MK87_PRO_TFT_BASE_HEIGHT = 135
+MK87_PRO_TFT_FRAME_BYTES = MK87_PRO_TFT_BASE_WIDTH * MK87_PRO_TFT_BASE_HEIGHT * 2  # 64800 bytes
+
+TFT_FUNC_NAMES: dict[int, str] = {
+    39: "Screen Off/On",
+    63: "GIF / Clock Mode",
+    84: "Screen Language: Chinese",
+    85: "Screen Language: English",
+    138: "Under-Screen LED",
+    192: "Switch User Animation",
+}
 
 REQ_HEADER = 0xAA
 RESP_HEADER = 0x55
@@ -60,6 +76,9 @@ class Cmd(IntEnum):
     SET_CUSTOM_LED_DATA = 0x24
     SET_MACRO = 0x25
     SET_FN_KEY = 0x26
+    SET_TEMPORARY_COMMAND_DATA = 0x34  # Clock sync (`hZ`)
+    SET_LED_USER_ANIMATION = 0x41      # Expected ACK cmd byte (0x55 0x41) for TFT 0x50
+    SET_TFT_USER_ANIMATION = 0x50      # 4104B bulk TFT upload (`fZ`)
 
 
 WRITE_CMDS = frozenset(
@@ -70,6 +89,8 @@ WRITE_CMDS = frozenset(
         Cmd.SET_CUSTOM_LED_DATA,
         Cmd.SET_MACRO,
         Cmd.SET_FN_KEY,
+        Cmd.SET_TEMPORARY_COMMAND_DATA,
+        Cmd.SET_TFT_USER_ANIMATION,
     }
 )
 
@@ -120,9 +141,14 @@ class PacketLogEntry:
 
     def format_line(self) -> str:
         suffix = f"  # {self.note}" if self.note else ""
+        hex_str = (
+            f"{self.data[:16].hex(' ')} ..."
+            if len(self.data) > 64
+            else self.data.hex(" ")
+        )
         return (
             f"{self.timestamp} {self.direction} {self.cmd_label:<26} "
-            f"({len(self.data):2d}B) {self.data.hex(' ')}{suffix}"
+            f"({len(self.data):2d}B) {hex_str}{suffix}"
         )
 
 
@@ -287,6 +313,56 @@ class DeviceInfo:
     @property
     def is_magnetic(self) -> bool:
         return self.sensor != 0xFFFF and self.axis_info != 0
+
+    @property
+    def has_tft(self) -> bool:
+        return self.tft_direction != 0xFF
+
+
+@dataclass(frozen=True)
+class TftBulkEndpointInfo:
+    """Read-only HID descriptor summary for USB `usage_page=0xFF67` (`rX()`)."""
+
+    vendor_id: int
+    product_id: int
+    interface_number: int
+    usage_page: int
+    usage: int
+    input_report_bytes: Optional[int]
+    output_report_bytes: Optional[int]
+    chunk_payload_bytes: Optional[int]
+    product_string: str
+    descriptor_hex: str
+
+
+@dataclass(frozen=True)
+class TftFnBinding:
+    """Fn-layer `FUNC` (`0x0D`) binding that controls the TFT screen."""
+
+    slot: int
+    func_id: int
+    description: str
+    raw_bytes: bytes
+
+
+@dataclass(frozen=True)
+class TftScreenStatus:
+    """Read-only TFT screen capabilities and settings queried from the keyboard."""
+
+    present: bool
+    width: int
+    height: int
+    tft_direction: int
+    color_byte_order: int
+    pixel_format: str
+    bytes_per_frame: int
+    max_frames: int
+    max_stream_bytes: int
+    display_time: int
+    external_version: str
+    fn_screen_bindings: tuple[TftFnBinding, ...]
+    bulk_endpoint: Optional[TftBulkEndpointInfo] = None
+    can_read_pixels: bool = False
 
 
 @dataclass(frozen=True)
@@ -868,6 +944,27 @@ class ProtocolClient:
     def get_led_effect(self, timeout_ms: int = 1000, max_retries: int = 3) -> LedEffect:
         return decode_led_effect(self._read_bytes(Cmd.GET_LED_EFFECT, 16, timeout_ms=timeout_ms, max_retries=max_retries))
 
+    def get_tft_status(
+        self,
+        base_width: int = MK87_PRO_TFT_BASE_WIDTH,
+        base_height: int = MK87_PRO_TFT_BASE_HEIGHT,
+        bulk_endpoint: Optional[TftBulkEndpointInfo] = None,
+        timeout_ms: int = 1000,
+    ) -> TftScreenStatus:
+        """Read-only query of all TFT-related fields (`0x10`, `0x11`, `0x16`). Sends zero writes."""
+        info = self.get_device_info(timeout_ms=timeout_ms)
+        t_ms = max(timeout_ms, 2000) if info.frame_version == 1 else timeout_ms
+        gm = self.get_game_mode(timeout_ms=t_ms)
+        fn_slots, _ = self.get_fn_key_matrix(timeout_ms=t_ms)
+        return resolve_tft_status(
+            device_info=info,
+            game_mode=gm,
+            fn_key_matrix=fn_slots,
+            base_width=base_width,
+            base_height=base_height,
+            bulk_endpoint=bulk_endpoint,
+        )
+
     def get_custom_led_data(self, timeout_ms: int = 1000, max_retries: int = 3) -> tuple[list[CustomLedEntry], bytes]:
         raw = self._read_bytes(Cmd.GET_CUSTOM_LED_DATA, 512, timeout_ms=timeout_ms, max_retries=max_retries)
         return decode_custom_led(raw), raw
@@ -1121,6 +1218,26 @@ class ProtocolClient:
         )
         return list(self.last_dry_run_packets) if effective_dry else []
 
+    def set_tft_date_time(
+        self,
+        dt: Optional[datetime] = None,
+        timeout_ms: int = 500,
+        max_retries: int = 3,
+        dry_run: Optional[bool] = None,
+    ) -> list[bytes]:
+        """Send TFT clock sync (`SET_TEMPORARY_COMMAND_DATA` 0x34, `hZ()` in bundle)."""
+        raw = encode_tft_datetime(dt)
+        effective_dry = self.dry_run if dry_run is None else dry_run
+        self.send_command(
+            cmd=Cmd.SET_TEMPORARY_COMMAND_DATA,
+            content_size=24,
+            data=raw,
+            timeout_ms=timeout_ms,
+            max_retries=max_retries,
+            dry_run=effective_dry,
+        )
+        return list(self.last_dry_run_packets) if effective_dry else []
+
     def restore_config(
         self,
         dump: FullConfigDump,
@@ -1136,6 +1253,287 @@ class ProtocolClient:
         planned.extend(self.set_macros(dump.macros, timeout_ms=timeout_ms, dry_run=dry_run))
         planned.extend(self.set_game_mode(dump.game_mode, timeout_ms=timeout_ms, dry_run=dry_run))
         return planned
+
+
+def resolve_tft_status(
+    device_info: DeviceInfo,
+    game_mode: GameModeInfo,
+    fn_key_matrix: Sequence[KeySlot],
+    base_width: int = MK87_PRO_TFT_BASE_WIDTH,
+    base_height: int = MK87_PRO_TFT_BASE_HEIGHT,
+    bulk_endpoint: Optional[TftBulkEndpointInfo] = None,
+) -> TftScreenStatus:
+    """Derive read-only TFT capabilities from `GET_DEVICE_INFO`, `GET_GAME_MODE`, and `GET_FN_KEY`."""
+    present = device_info.has_tft
+    if not present:
+        width, height = 0, 0
+    elif device_info.tft_direction == 1:
+        # `Z9()` in layout-classic-7emdNSzZ.js swaps width and height when tftDirection === 1
+        width, height = base_height, base_width
+    else:
+        width, height = base_width, base_height
+
+    pixel_format = "rgb565_be" if device_info.tft_color_byte_order == 1 else "rgb565_le"
+    bytes_per_frame = width * height * 2
+    max_stream_bytes = (256 + device_info.tft_max_frames * bytes_per_frame) if present else 0
+
+    bindings: list[TftFnBinding] = []
+    for idx, slot in enumerate(fn_key_matrix):
+        if slot.page_type == 0x0D:
+            func_id = (slot.param1 << 16) | (slot.param2 << 8) | slot.param3
+            if func_id in TFT_FUNC_NAMES:
+                bindings.append(
+                    TftFnBinding(
+                        slot=idx,
+                        func_id=func_id,
+                        description=TFT_FUNC_NAMES[func_id],
+                        raw_bytes=slot.to_bytes(),
+                    )
+                )
+
+    return TftScreenStatus(
+        present=present,
+        width=width,
+        height=height,
+        tft_direction=device_info.tft_direction,
+        color_byte_order=device_info.tft_color_byte_order,
+        pixel_format=pixel_format,
+        bytes_per_frame=bytes_per_frame,
+        max_frames=device_info.tft_max_frames,
+        max_stream_bytes=max_stream_bytes,
+        display_time=game_mode.tft_display_time,
+        external_version=device_info.external_version,
+        fn_screen_bindings=tuple(bindings),
+        bulk_endpoint=bulk_endpoint,
+        can_read_pixels=False,
+    )
+
+
+def inspect_tft_bulk_endpoints(
+    vid: int = VENDOR_ID,
+    pids: Sequence[int] = KNOWN_PRODUCT_IDS,
+) -> list[TftBulkEndpointInfo]:
+    """Read-only enumeration + report descriptor check for `usage_page=0xFF67` (`rX()`).
+
+    Opens the HID handle solely to read its report descriptor and closes immediately;
+    no output or feature reports are transmitted.
+    """
+    import hid
+
+    pid_set = set(pids)
+    results: list[TftBulkEndpointInfo] = []
+    for d in hid.enumerate():
+        if d["vendor_id"] != vid or d["product_id"] not in pid_set or d["usage_page"] != TFT_BULK_USAGE_PAGE:
+            continue
+        dev = hid.device()
+        desc = b""
+        in_sz: Optional[int] = None
+        out_sz: Optional[int] = None
+        try:
+            dev.open_path(d["path"])
+            if hasattr(dev, "get_report_descriptor"):
+                desc = bytes(dev.get_report_descriptor())
+            in_sz, out_sz = parse_report_sizes(desc)
+        finally:
+            try:
+                dev.close()
+            except Exception:
+                pass
+        chunk_sz = (out_sz - HEADER_SIZE) if (out_sz is not None and out_sz > HEADER_SIZE) else None
+        results.append(
+            TftBulkEndpointInfo(
+                vendor_id=d["vendor_id"],
+                product_id=d["product_id"],
+                interface_number=d["interface_number"],
+                usage_page=d["usage_page"],
+                usage=d["usage"],
+                input_report_bytes=in_sz,
+                output_report_bytes=out_sz,
+                chunk_payload_bytes=chunk_sz,
+                product_string=d.get("product_string") or "",
+                descriptor_hex=desc.hex(),
+            )
+        )
+    results.sort(key=lambda e: (e.product_id, e.interface_number))
+    return results
+
+
+def rgb565_pixel(r: int, g: int, b: int, big_endian: bool = False) -> bytes:
+    """Convert 8-bit RGB to 2-byte RGB565 (`IB()`/`LB()` in bundle). Default is little-endian."""
+    v = ((r & 0xF8) << 8) | ((g & 0xFC) << 3) | ((b & 0xF8) >> 3)
+    hi, lo = (v >> 8) & 0xFF, v & 0xFF
+    return bytes((hi, lo)) if big_endian else bytes((lo, hi))
+
+
+def build_tft_frame_table(delays: Sequence[int]) -> bytes:
+    """Build 256-byte TFT frame delay table (`RB()` in layout-classic-7emdNSzZ.js)."""
+    n = len(delays)
+    if not (1 <= n <= 255):
+        raise ValueError(f"Frame count must be 1..255, got {n}")
+    table = bytearray([0xFF]) * 256
+    table[0] = n
+    for i in range(n - 1):
+        table[i + 1] = min(max(0, int(delays[i])) * 5, 255)
+    table[n] = 0
+    return bytes(table)
+
+
+def build_tft_user_animation_packets(payload: bytes) -> list[bytes]:
+    """Split `256B frame_table + RGB565 frames` into 4104B `0x50` HID reports (`fZ()`)."""
+    if not payload:
+        raise ValueError("TFT payload cannot be empty")
+    total = (len(payload) + TFT_BULK_CHUNK_SIZE - 1) // TFT_BULK_CHUNK_SIZE
+    packets: list[bytes] = []
+    for idx in range(total):
+        data = payload[idx * TFT_BULK_CHUNK_SIZE : (idx + 1) * TFT_BULK_CHUNK_SIZE].ljust(
+            TFT_BULK_CHUNK_SIZE, b"\x00"
+        )
+        hdr = bytes(
+            (
+                REQ_HEADER,
+                Cmd.SET_TFT_USER_ANIMATION,
+                idx & 0xFF,
+                (idx >> 8) & 0xFF,
+                total & 0xFF,
+                (total >> 8) & 0xFF,
+                0x50,
+                0x06,
+            )
+        )
+        packets.append(hdr + data)
+    return packets
+
+
+def encode_tft_datetime(dt: Optional[datetime] = None) -> bytes:
+    """Encode 10-byte TFT clock sync payload (`hZ()` in layout-classic-7emdNSzZ.js)."""
+    now = dt or datetime.now()
+    # JS dayjs.day(): 0 = Sunday .. 6 = Saturday
+    weekday_sun0 = (now.weekday() + 1) % 7
+    return bytes(
+        (
+            0x5A,
+            0x01,
+            0x5A,
+            now.year % 100,
+            now.month,
+            now.day,
+            now.hour,
+            now.minute,
+            now.second,
+            weekday_sun0,
+        )
+    )
+
+
+def open_tft_bulk_transport(
+    vid: int = VENDOR_ID,
+    pid: int = USB_PRODUCT_ID,
+) -> tuple[RealHidTransport, TftBulkEndpointInfo]:
+    """Open the USB 0c45:8047 interface whose report descriptor allows 4104B output reports."""
+    endpoints = inspect_tft_bulk_endpoints(vid=vid, pids=(pid,))
+    valid = [ep for ep in endpoints if ep.output_report_bytes == TFT_BULK_REPORT_SIZE]
+    if not valid:
+        raise RuntimeError(
+            f"No {vid:04x}:{pid:04x} HID interface with {TFT_BULK_REPORT_SIZE}B output report found. "
+            "Connect the keyboard over USB cable (2.4G dongle is not supported for TFT upload)."
+        )
+    ep = valid[0]
+    import hid
+
+    for d in hid.enumerate():
+        if (
+            d["vendor_id"] == ep.vendor_id
+            and d["product_id"] == ep.product_id
+            and d["interface_number"] == ep.interface_number
+            and d["usage_page"] == ep.usage_page
+        ):
+            return RealHidTransport(d["path"], packet_size=TFT_BULK_REPORT_SIZE), ep
+    raise RuntimeError("Matched TFT bulk HID interface disappeared before opening.")
+
+
+class TftUploadCancelled(RuntimeError):
+    """Raised when a TFT upload is cancelled by the user between packets."""
+
+
+def upload_tft_user_animation(
+    transport: HidTransport,
+    payload: bytes,
+    logger: Optional[PacketLogger] = None,
+    timeout_ms: int = 2000,
+    max_retries: int = 3,
+    dry_run: bool = False,
+    on_progress: Optional[Callable[[int, int], None]] = None,
+    cancel_check: Optional[Callable[[], bool]] = None,
+) -> list[bytes]:
+    """Send a `SET_TFT_USER_ANIMATION` (0x50) stream over a 4104B bulk HID transport.
+
+    Waits after each packet for a reply starting with `55 41` (timeout 2000 ms, up to 3 retries).
+    Stops immediately on missing ACK or cancellation.
+    """
+    assert_cmd_allowed(Cmd.SET_TFT_USER_ANIMATION)
+    packets = build_tft_user_animation_packets(payload)
+    total = len(packets)
+    log = logger or PacketLogger()
+
+    if dry_run:
+        for idx, pkt in enumerate(packets):
+            if cancel_check and cancel_check():
+                raise TftUploadCancelled(f"TFT dry-run cancelled before packet {idx + 1}/{total}")
+            log.record("DRY_TX", pkt, cmd=Cmd.SET_TFT_USER_ANIMATION, note=f"tft dry-run {idx + 1}/{total}")
+            if on_progress:
+                on_progress(idx + 1, total)
+        return packets
+
+    if transport.packet_size != TFT_BULK_REPORT_SIZE:
+        raise ValueError(
+            f"TFT upload requires {TFT_BULK_REPORT_SIZE}B transport, got {transport.packet_size}B"
+        )
+
+    for stale in transport.drain():
+        log.record("RX", stale, note="drained stale")
+
+    for idx, pkt in enumerate(packets):
+        if cancel_check and cancel_check():
+            raise TftUploadCancelled(f"TFT upload cancelled before packet {idx + 1}/{total}")
+
+        acked = False
+        unexpected: list[bytes] = []
+        for attempt in range(max_retries + 1):
+            note = f"tft pkt {idx + 1}/{total}" + (f" retry {attempt}" if attempt else "")
+            log.record("TX", pkt, cmd=Cmd.SET_TFT_USER_ANIMATION, note=note)
+            transport.write_report(pkt)
+
+            deadline = time.monotonic() + (timeout_ms / 1000.0)
+            while True:
+                if cancel_check and cancel_check():
+                    raise TftUploadCancelled(f"TFT upload cancelled while waiting for ACK {idx + 1}/{total}")
+                rem_ms = int((deadline - time.monotonic()) * 1000)
+                if rem_ms <= 0:
+                    break
+                raw = transport.read_report(min(rem_ms, 200))
+                if raw is None:
+                    if isinstance(transport, FakeHidTransport):
+                        break
+                    continue
+                if len(raw) >= 2 and raw[0] == RESP_HEADER and raw[1] == Cmd.SET_LED_USER_ANIMATION:
+                    log.record("RX", raw, cmd=raw[1], note=f"tft ack {idx + 1}/{total}")
+                    acked = True
+                    break
+                log.record("RX", raw, note="unexpected tft packet")
+                unexpected.append(raw)
+
+            if acked:
+                break
+
+        if not acked:
+            raise ProtocolTimeoutError(
+                f"Missing 55 41 ACK for TFT packet {idx + 1}/{total} after {max_retries + 1} attempts",
+                unexpected_packets=unexpected,
+            )
+        if on_progress:
+            on_progress(idx + 1, total)
+
+    return packets
 
 
 def find_driver_interfaces(

@@ -75,7 +75,8 @@ def format_device_info(info: DeviceInfo) -> str:
         f"  Sensor / Axis     : sensor={info.sensor}, axisInfo={info.axis_info}, rtPrecision={info.rt_precision}",
         f"  Frame / Light ver : frame={info.frame_version}, lighting={info.lighting_version}, "
         f"fwStatus={info.firmware_status}",
-        f"  TFT / GIF / LED   : tftFrames={info.tft_max_frames}, gifFrames={info.gif_max_frames}, "
+        f"  TFT / GIF / LED   : tftFrames={info.tft_max_frames}, tftDir={info.tft_direction}, "
+        f"tftByteOrder={info.tft_color_byte_order}, gifFrames={info.gif_max_frames}, "
         f"ledFrames={info.led_max_frames}",
         f"  Raw payload (48B) : {info.raw_payload.hex(' ')}",
     ]

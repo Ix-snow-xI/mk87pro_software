@@ -50,6 +50,26 @@ class TestDesktopUI(unittest.TestCase):
             self.assertEqual(len(win._macro_draft[0]), 2)
             self.assertIn("2 steps", win.macro_list.item(0).text())
 
+            # TFT Screen Editor: solid colour (0, 66, 65) -> 65056B payload, dry-run & Demo upload
+            from PySide6.QtGui import QColor
+
+            win.tft_editor.set_solid_color(QColor(0, 66, 65))
+            payload = win.tft_editor.build_current_payload()
+            self.assertEqual(len(payload), 65_056)
+            self.assertEqual(payload[:4], b"\x01\x00\xff\xff")
+            self.assertEqual(payload[256:260], b"\x08\x02\x08\x02")
+            win.tft_editor.slider_zoom.setValue(150)
+            win.tft_editor.slider_pan_x.setValue(10)
+            self.assertEqual(win.tft_editor.lbl_zoom.text(), "150%")
+
+            win.tft_editor.start_upload()
+            if win.tft_editor._worker is not None:
+                win.tft_editor._worker.wait(5000)
+            app.processEvents()
+            self.assertEqual(win.tft_editor.progress_bar.value(), 16)
+
+            win.tft_editor.sync_clock()
+
             # Packet log populated
             self.assertGreater(len(win.log_text.toPlainText()), 100)
         finally:

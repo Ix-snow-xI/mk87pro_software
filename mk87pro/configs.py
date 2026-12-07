@@ -11,6 +11,18 @@ DEFAULT_BUNDLE_PATH = Path(__file__).resolve().parent.parent / "layout-classic-7
 
 
 @dataclass(frozen=True)
+class BundleTftConfig:
+    name: str
+    localforage_key: str
+    width: int
+    height: int
+    built_in_count: int = 1
+    hide_screen_time_calibration: bool = False
+    is_show_tft_info: bool = False
+    material_ids: tuple[int, ...] = ()
+
+
+@dataclass(frozen=True)
 class BundleConfigSummary:
     filename: str
     vendor_id: int
@@ -21,6 +33,35 @@ class BundleConfigSummary:
     routes: tuple[str, ...]
     key_count: int
     image: str
+    tft_config: Optional[BundleTftConfig] = None
+
+
+def _parse_tft_config(chunk: str) -> Optional[BundleTftConfig]:
+    m = re.search(r"tftConfig:\{([^}]*)\}", chunk[:40_000])
+    if not m:
+        return None
+    body = m.group(1)
+    name_m = re.search(r"name:`([^`]*)`", body)
+    key_m = re.search(r"localforageKey:`([^`]*)`", body)
+    w_m = re.search(r"width:(\d+)", body)
+    h_m = re.search(r"height:(\d+)", body)
+    if not w_m or not h_m:
+        return None
+    bi_m = re.search(r"builtInCount:(\d+)", body)
+    hide_m = re.search(r"hideScreenTimeCalibration:(!0|!1|true|false)", body)
+    info_m = re.search(r"isShowTftInfo:(!0|!1|true|false)", body)
+    mat_m = re.search(r"materialIds:\[([^\]]*)\]", body)
+    mat_ids = tuple(int(x) for x in re.findall(r"\d+", mat_m.group(1))) if mat_m else ()
+    return BundleTftConfig(
+        name=name_m.group(1) if name_m else "",
+        localforage_key=key_m.group(1) if key_m else "",
+        width=int(w_m.group(1)),
+        height=int(h_m.group(1)),
+        built_in_count=int(bi_m.group(1)) if bi_m else 1,
+        hide_screen_time_calibration=hide_m.group(1) in ("!0", "true") if hide_m else False,
+        is_show_tft_info=info_m.group(1) in ("!0", "true") if info_m else False,
+        material_ids=mat_ids,
+    )
 
 
 def _extract_object_chunk(src: str, start: int) -> str:
@@ -75,6 +116,7 @@ def load_dongle_configs(
             routes=routes,
             key_count=key_count,
             image=img_m.group(1) if img_m else "",
+            tft_config=_parse_tft_config(chunk),
         )
     return configs
 

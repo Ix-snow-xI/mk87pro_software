@@ -64,6 +64,7 @@ from mk87pro.protocol import (
     encode_macros,
 )
 from mk87pro.ui.keyboard_widget import KNOB_KEYS, KeyboardWidget
+from mk87pro.ui.tft_widget import TftEditorWidget
 
 APP_STYLESHEET = """
 QMainWindow, QWidget {
@@ -182,6 +183,8 @@ def _build_demo_transport() -> FakeHidTransport:
         cmd = Cmd(req[1])
         length = req[2]
         addr = req[3] | (req[4] << 8)
+        if cmd == Cmd.SET_TEMPORARY_COMMAND_DATA:
+            return bytes((0x55, cmd, length, req[3], req[4], req[5], req[6], req[7])) + bytes(56)
         if cmd in write_map:
             dst = blocks[write_map[cmd]]
             if addr + length > len(dst):
@@ -304,6 +307,8 @@ class MainWindow(QMainWindow):
         self.tabs.addTab(self._build_keys_tab(), "Key Assignment")
         self.tabs.addTab(self._build_lighting_tab(), "Lighting")
         self.tabs.addTab(self._build_macros_tab(), "Macros")
+        self.tft_editor = TftEditorWidget(self._manager, on_error=self._handle_hid_error)
+        self.tabs.addTab(self.tft_editor, "TFT Screen")
         self.tabs.addTab(self._build_profiles_tab(), "Profiles, Backup & Settings")
         self.tabs.addTab(self._build_log_tab(), "Packet Log")
         splitter.addWidget(self.tabs)
@@ -1104,6 +1109,9 @@ class MainWindow(QMainWindow):
             self._handle_hid_error("Settings Write Failed", exc)
 
     def closeEvent(self, event) -> None:  # noqa: N802
+        self.tft_editor.cancel_upload()
+        if self.tft_editor._worker is not None and self.tft_editor._worker.isRunning():
+            self.tft_editor._worker.wait(1000)
         self._poll_timer.stop()
         self._reconnect_timer.stop()
         self._manager.disconnect()
