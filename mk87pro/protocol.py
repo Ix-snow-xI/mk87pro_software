@@ -1,0 +1,1183 @@
+"""USB HID protocol layer for Ajazz / Nacodex MK87 Pro (USB 0c45:8047 & 2.4G 0c45:fefe).
+
+Packet layout and offsets verified from `layout-classic-7emdNSzZ.js` and live
+WebHID traffic on `0c45:8047` (see PROTOCOL.md).
+
+Forbidden commands (factory reset, OTA, flash download, serial writes) are
+intentionally excluded from this module.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from enum import IntEnum
+from pathlib import Path
+from typing import Callable, Optional, Protocol, Sequence
+import time
+
+VENDOR_ID = 0x0C45
+USB_PRODUCT_ID = 0x8047
+DONGLE_PRODUCT_ID = 0xFEFE
+PRODUCT_ID = DONGLE_PRODUCT_ID  # backwards-compatible alias
+KNOWN_PRODUCT_IDS = (USB_PRODUCT_ID, DONGLE_PRODUCT_ID)
+
+# Usage pages accepted by `ue()` in layout-classic-7emdNSzZ.js
+DRIVER_USAGE_PAGES = (0xFF68, 0xFF80, 0xFF60, 0xFF00, 0xFF01, 0xFF1B)
+
+REQ_HEADER = 0xAA
+RESP_HEADER = 0x55
+HEADER_SIZE = 8
+
+
+class Cmd(IntEnum):
+    """Verified safe read/write commands from `lX` in layout-classic-7emdNSzZ.js.
+
+    Forbidden commands (factory reset 0x0F, flash download 0x4F, OTA 0x80..0x8F,
+    serial writes) are deliberately omitted and blocked at runtime.
+    """
+
+    # Read commands
+    GET_DEVICE_INFO = 0x10
+    GET_GAME_MODE = 0x11
+    GET_KEY = 0x12
+    GET_LED_EFFECT = 0x13
+    GET_CUSTOM_LED_DATA = 0x14
+    GET_MACRO = 0x15
+    GET_FN_KEY = 0x16
+    GET_MAGNETIC_AXIS_RT = 0x17
+    GET_MAGNETIC_AXIS_DKS_DATA = 0x18
+    GET_LIGHT_BOX = 0x1B
+    GET_DEFAULT_FN_KEY_MATRIX = 0x1C
+    GET_SIDE_LIGHT = 0x1D
+    GET_TRIGGER_KEY = 0x1E
+    GET_DEFAULT_KEY_MATRIX = 0x1F
+
+    # Safe write commands (only after backup exists)
+    SET_GAME_MODE = 0x21
+    SET_KEY = 0x22
+    SET_LED_EFFECT = 0x23
+    SET_CUSTOM_LED_DATA = 0x24
+    SET_MACRO = 0x25
+    SET_FN_KEY = 0x26
+
+
+WRITE_CMDS = frozenset(
+    {
+        Cmd.SET_GAME_MODE,
+        Cmd.SET_KEY,
+        Cmd.SET_LED_EFFECT,
+        Cmd.SET_CUSTOM_LED_DATA,
+        Cmd.SET_MACRO,
+        Cmd.SET_FN_KEY,
+    }
+)
+
+FORBIDDEN_CMDS = frozenset({0x0F, 0x4F, *range(0x80, 0x90)})
+
+
+def assert_cmd_allowed(cmd: int) -> None:
+    if cmd in FORBIDDEN_CMDS:
+        raise PermissionError(f"Command 0x{cmd:02X} is permanently forbidden (factory reset / OTA / flash).")
+    if cmd not in CMD_NAMES:
+        raise ValueError(f"Unknown or unverified command 0x{cmd:02X}; refusing to send guessed command.")
+
+
+def classify_async_packet(packet: bytes) -> Optional[str]:
+    """Identify 2.4G async status notifications from `_X`, `vX`, `yX`, `bX`."""
+    if len(packet) < 3:
+        return None
+    if packet[0] == 0x55 and packet[1] == 0xFC:
+        return {4: "24g_disconnect", 5: "device_reset", 6: "24g_sleep"}.get(packet[2])
+    if packet[0] == 0xA6 and packet[1] == 0xFF and packet[2] == 0x01:
+        return "24g_wake"
+    return None
+
+
+CMD_NAMES = {c.value: c.name for c in Cmd}
+
+
+def cmd_name(cmd: int) -> str:
+    return CMD_NAMES.get(cmd, f"CMD_0x{cmd:02X}")
+
+
+def format_bcd_version(raw: int, minor_digits: int = 2) -> str:
+    """Port of `iX(e, t=2)` from layout-classic-7emdNSzZ.js."""
+    nibbles = [(raw >> 12) & 0xF, (raw >> 8) & 0xF, (raw >> 4) & 0xF, raw & 0xF]
+    major = "".join(str(d) for d in nibbles[: 4 - minor_digits]).lstrip("0") or "0"
+    minor = "".join(str(d) for d in nibbles[4 - minor_digits :])
+    return f"{major}.{minor}"
+
+
+@dataclass(frozen=True)
+class PacketLogEntry:
+    timestamp: str
+    direction: str  # "TX" or "RX"
+    cmd: int
+    cmd_label: str
+    data: bytes
+    note: str = ""
+
+    def format_line(self) -> str:
+        suffix = f"  # {self.note}" if self.note else ""
+        return (
+            f"{self.timestamp} {self.direction} {self.cmd_label:<26} "
+            f"({len(self.data):2d}B) {self.data.hex(' ')}{suffix}"
+        )
+
+
+class PacketLogger:
+    """Records every sent and received HID report to memory and an optional file."""
+
+    def __init__(self, log_path: Optional[Path] = None) -> None:
+        self.entries: list[PacketLogEntry] = []
+        self.log_path = log_path
+        if log_path is not None:
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+
+    def record(self, direction: str, data: bytes, cmd: Optional[int] = None, note: str = "") -> PacketLogEntry:
+        ts = datetime.now(timezone.utc).astimezone().isoformat(timespec="milliseconds")
+        if cmd is None and len(data) >= 2 and data[0] in (REQ_HEADER, RESP_HEADER):
+            cmd = data[1]
+        label = cmd_name(cmd) if cmd is not None else "RAW"
+        entry = PacketLogEntry(ts, direction, cmd if cmd is not None else -1, label, bytes(data), note)
+        self.entries.append(entry)
+        if self.log_path is not None:
+            with self.log_path.open("a", encoding="utf-8") as fh:
+                fh.write(entry.format_line() + "\n")
+        return entry
+
+
+def parse_report_sizes(descriptor: bytes) -> tuple[Optional[int], Optional[int]]:
+    """Extract (input_report_bytes, output_report_bytes) from a simple HID report descriptor."""
+    report_size = 0
+    report_count = 0
+    input_bytes: Optional[int] = None
+    output_bytes: Optional[int] = None
+
+    i = 0
+    n = len(descriptor)
+    while i < n:
+        b = descriptor[i]
+        if b == 0xFE:  # Long item
+            if i + 2 >= n:
+                break
+            data_len = descriptor[i + 1]
+            i += 3 + data_len
+            continue
+        size_code = b & 0x03
+        data_len = 4 if size_code == 3 else size_code
+        tag = b & 0xFC
+        if i + 1 + data_len > n:
+            break
+        val = int.from_bytes(descriptor[i + 1 : i + 1 + data_len], "little")
+        if tag == 0x74:  # Report Size (bits)
+            report_size = val
+        elif tag == 0x94:  # Report Count
+            report_count = val
+        elif tag == 0x80:  # Input
+            bits = report_size * report_count
+            if bits > 0:
+                input_bytes = (input_bytes or 0) + (bits + 7) // 8
+        elif tag == 0x90:  # Output
+            bits = report_size * report_count
+            if bits > 0:
+                output_bytes = (output_bytes or 0) + (bits + 7) // 8
+        i += 1 + data_len
+
+    return input_bytes, output_bytes
+
+
+def build_request(
+    cmd: int,
+    length: int,
+    addr: int = 0,
+    payload: bytes = b"",
+    packet_size: int = 32,
+    other_header: Optional[Sequence[Optional[int]]] = None,
+    is_last_packet: bool = True,
+) -> bytes:
+    """Port of `eX()` from layout-classic-7emdNSzZ.js."""
+    if packet_size < HEADER_SIZE:
+        raise ValueError(f"packet_size must be >= {HEADER_SIZE}, got {packet_size}")
+    if len(payload) > packet_size - HEADER_SIZE:
+        raise ValueError(f"payload {len(payload)}B exceeds chunk size {packet_size - HEADER_SIZE}B")
+
+    buf = bytearray(packet_size)
+    buf[0] = REQ_HEADER
+    buf[1] = cmd & 0xFF
+    buf[2] = length & 0xFF
+    buf[3] = addr & 0xFF
+    buf[4] = (addr >> 8) & 0xFF
+
+    if other_header is not None:
+        for idx, val in enumerate(other_header[:3]):
+            if val is not None:
+                buf[5 + idx] = val & 0xFF
+
+    if other_header is None or len(other_header) < 2 or other_header[1] is None:
+        buf[6] = 1 if is_last_packet else 0
+
+    if payload:
+        buf[HEADER_SIZE : HEADER_SIZE + len(payload)] = payload
+    return bytes(buf)
+
+
+@dataclass(frozen=True)
+class ParsedReply:
+    header: int
+    cmd: int
+    len_or_type: int
+    addr: int
+    data: bytes
+    raw: bytes
+
+
+def parse_reply(packet: bytes) -> Optional[ParsedReply]:
+    """Port of `tX()` from layout-classic-7emdNSzZ.js."""
+    if len(packet) < HEADER_SIZE or packet[0] != RESP_HEADER:
+        return None
+    return ParsedReply(
+        header=packet[0],
+        cmd=packet[1],
+        len_or_type=packet[2],
+        addr=packet[3] | (packet[4] << 8),
+        data=packet[HEADER_SIZE:],
+        raw=packet,
+    )
+
+
+@dataclass(frozen=True)
+class DeviceInfo:
+    """Decoded 48-byte `GET_DEVICE_INFO` payload (`fX()`)."""
+
+    rom_size: int
+    macro_space_flag: int
+    macro_space_raw: int
+    macro_space_size: int
+    vid: int
+    pid: int
+    version_raw: int
+    version: str
+    sensor: int
+    manufacturer: int
+    product: int
+    work_mode: int
+    battery_level: int
+    charge_status: int
+    current_profile: int
+    axis_info: int
+    tft_max_frames: int
+    gif_max_frames: int
+    led_max_frames: int
+    tft_direction: int
+    rt_precision: int
+    frame_version: int
+    lighting_version: int
+    firmware_status: int
+    max_profile: int
+    tft_color_byte_order: int
+    external_version: str
+    raw_payload: bytes = field(repr=False)
+
+    @property
+    def config_key_suffix(self) -> str:
+        return f"{self.manufacturer}-{self.product}"
+
+    @property
+    def is_magnetic(self) -> bool:
+        return self.sensor != 0xFFFF and self.axis_info != 0
+
+
+@dataclass(frozen=True)
+class GameModeInfo:
+    """Decoded 56-byte `GET_GAME_MODE` payload (`pX()`)."""
+
+    disable_win_key: bool
+    disable_alt_tab: bool
+    disable_alt_f4: bool
+    fn_switch: int
+    sleep_time: int
+    key_delay: int
+    report_rate: int
+    system_mode: int
+    tft_display_time: int
+    top_dead_zone: float
+    bottom_dead_zone: float
+    stability_mode: int
+    auto_calibration: int
+    single_key_wakeup: int
+    push_button_mode: int
+    nkro_switch: int
+    wireless_report_rate: int
+    power_mode: int
+    gamepad_switch: int
+    gamepad_type: int
+    office_mode: int
+    light_position_control: int
+    raw_payload: bytes = field(repr=False)
+
+
+@dataclass(frozen=True)
+class KeySlot:
+    """One 4-byte entry in the 128-slot keymap or Fn keymap."""
+
+    page_type: int
+    param1: int
+    param2: int
+    param3: int
+
+    def as_tuple(self) -> tuple[int, int, int, int]:
+        return (self.page_type, self.param1, self.param2, self.param3)
+
+    def to_bytes(self) -> bytes:
+        return bytes((self.page_type, self.param1, self.param2, self.param3))
+
+
+@dataclass(frozen=True)
+class LedEffect:
+    """Decoded 16-byte `GET_LED_EFFECT` payload (`RX()`)."""
+
+    mode: int
+    red: int
+    green: int
+    blue: int
+    driver_setting: int
+    secondary_red: int
+    secondary_green: int
+    secondary_blue: int
+    color_mode: int
+    brightness: int
+    speed: int
+    direction: int
+    effect_mode_type: int
+    check_code_l: int
+    check_code_h: int
+    raw_payload: bytes = field(repr=False)
+
+
+@dataclass(frozen=True)
+class CustomLedEntry:
+    led_id: int
+    red: int
+    green: int
+    blue: int
+
+
+@dataclass(frozen=True)
+class MacroAction:
+    is_press: bool
+    action_type: int
+    key_code: int
+    delay_ms: int
+
+
+@dataclass(frozen=True)
+class MacroEntry:
+    macro_id: int
+    offset: int
+    actions: list[MacroAction]
+
+
+@dataclass(frozen=True)
+class FullConfigDump:
+    """Complete read-only snapshot of the keyboard's configuration blocks."""
+
+    device_info: DeviceInfo
+    game_mode: GameModeInfo
+    key_matrix: list[KeySlot]
+    fn_key_matrix: list[KeySlot]
+    default_fn_key_matrix: Optional[list[KeySlot]]
+    led_effect: LedEffect
+    custom_led: list[CustomLedEntry]
+    macros: list[MacroEntry]
+    raw_key_matrix: bytes = field(repr=False)
+    raw_fn_key_matrix: bytes = field(repr=False)
+    raw_default_fn_key_matrix: Optional[bytes] = field(repr=False)
+    raw_custom_led: bytes = field(repr=False)
+    raw_macro_index: bytes = field(repr=False)
+
+
+def decode_device_info(payload: bytes) -> DeviceInfo:
+    if len(payload) < 38:
+        raise ValueError(f"GET_DEVICE_INFO payload too short: {len(payload)}B (need >= 38B)")
+    b = payload[:48] if len(payload) >= 48 else payload.ljust(48, b"\x00")
+    macro_raw = b[2] | (b[3] << 8)
+    macro_size = macro_raw if b[1] == 1 else 512
+    ver_raw = b[8] | (b[9] << 8)
+    ext_raw = b[36] | (b[37] << 8)
+    return DeviceInfo(
+        rom_size=b[0],
+        macro_space_flag=b[1],
+        macro_space_raw=macro_raw,
+        macro_space_size=macro_size,
+        vid=b[4] | (b[5] << 8),
+        pid=b[6] | (b[7] << 8),
+        version_raw=ver_raw,
+        version=format_bcd_version(ver_raw),
+        sensor=b[10] | (b[11] << 8),
+        manufacturer=b[12] | (b[13] << 8),
+        product=b[14] | (b[15] << 8),
+        work_mode=b[16],
+        battery_level=b[17],
+        charge_status=b[18],
+        current_profile=b[19],
+        axis_info=b[20] | (b[21] << 8),
+        tft_max_frames=b[22] | (b[23] << 8),
+        gif_max_frames=b[24] | (b[25] << 8),
+        led_max_frames=b[26] | (b[27] << 8),
+        tft_direction=b[28],
+        rt_precision=b[29],
+        frame_version=b[30],
+        lighting_version=b[31],
+        firmware_status=b[32],
+        max_profile=b[33],
+        tft_color_byte_order=b[35],
+        external_version="" if ext_raw == 0xFFFF else format_bcd_version(ext_raw),
+        raw_payload=bytes(b),
+    )
+
+
+def decode_game_mode(payload: bytes) -> GameModeInfo:
+    if len(payload) < 25:
+        raise ValueError(f"GET_GAME_MODE payload too short: {len(payload)}B")
+    r = payload[:56] if len(payload) >= 56 else payload.ljust(56, b"\x00")
+    return GameModeInfo(
+        disable_win_key=bool(r[1] & 1),
+        disable_alt_tab=bool((r[1] >> 1) & 1),
+        disable_alt_f4=bool((r[1] >> 2) & 1),
+        fn_switch=r[2],
+        sleep_time=r[3],
+        key_delay=r[4],
+        report_rate=r[5],
+        system_mode=r[6],
+        tft_display_time=r[7],
+        top_dead_zone=r[8] / 100.0,
+        bottom_dead_zone=r[9] / 100.0,
+        stability_mode=r[11],
+        auto_calibration=r[14],
+        single_key_wakeup=r[15],
+        push_button_mode=r[16],
+        nkro_switch=r[17],
+        wireless_report_rate=r[18] | (r[19] << 8),
+        power_mode=r[20],
+        gamepad_switch=r[21],
+        gamepad_type=r[22],
+        office_mode=r[23],
+        light_position_control=r[24],
+        raw_payload=bytes(r),
+    )
+
+
+def decode_key_matrix(payload: bytes) -> list[KeySlot]:
+    if len(payload) < 512:
+        raise ValueError(f"Key matrix payload too short: {len(payload)}B (need 512B)")
+    return [
+        KeySlot(payload[i * 4], payload[i * 4 + 1], payload[i * 4 + 2], payload[i * 4 + 3])
+        for i in range(128)
+    ]
+
+
+def decode_led_effect(payload: bytes) -> LedEffect:
+    if len(payload) < 16:
+        raise ValueError(f"GET_LED_EFFECT payload too short: {len(payload)}B (need 16B)")
+    r = payload[:16]
+    return LedEffect(
+        mode=r[0],
+        red=r[1],
+        green=r[2],
+        blue=r[3],
+        driver_setting=r[4],
+        secondary_red=r[5],
+        secondary_green=r[6],
+        secondary_blue=r[7],
+        color_mode=r[8],
+        brightness=r[9],
+        speed=r[10],
+        direction=r[11],
+        effect_mode_type=r[12],
+        check_code_l=r[14],
+        check_code_h=r[15],
+        raw_payload=bytes(r),
+    )
+
+
+def decode_custom_led(payload: bytes) -> list[CustomLedEntry]:
+    if len(payload) < 512:
+        raise ValueError(f"GET_CUSTOM_LED_DATA payload too short: {len(payload)}B (need 512B)")
+    return [
+        CustomLedEntry(payload[i * 4], payload[i * 4 + 1], payload[i * 4 + 2], payload[i * 4 + 3])
+        for i in range(128)
+    ]
+
+
+def encode_key_matrix(slots: Sequence[KeySlot]) -> bytes:
+    if len(slots) != 128:
+        raise ValueError(f"Key matrix must have 128 slots, got {len(slots)}")
+    return b"".join(s.to_bytes() for s in slots)
+
+
+def encode_led_effect(effect: LedEffect) -> bytes:
+    """Port of `zX()` in layout-classic-7emdNSzZ.js (16B payload with 0xFF/0xAA/0x55 markers)."""
+    buf = bytearray(16)
+    buf[0] = effect.mode & 0xFF
+    buf[1] = effect.red & 0xFF
+    buf[2] = effect.green & 0xFF
+    buf[3] = effect.blue & 0xFF
+    buf[4] = 0xFF  # driverSetting
+    buf[5] = effect.secondary_red & 0xFF
+    buf[6] = effect.secondary_green & 0xFF
+    buf[7] = effect.secondary_blue & 0xFF
+    buf[8] = effect.color_mode & 0xFF
+    buf[9] = max(0, min(6, effect.brightness)) & 0xFF
+    buf[10] = max(1, min(6, effect.speed)) & 0xFF
+    buf[11] = effect.direction & 0xFF
+    buf[12] = effect.effect_mode_type & 0xFF
+    buf[14] = 0xAA
+    buf[15] = 0x55
+    return bytes(buf)
+
+
+def encode_custom_led(entries: Sequence[CustomLedEntry]) -> bytes:
+    """Port of `VX()` in layout-classic-7emdNSzZ.js (512B payload)."""
+    buf = bytearray(512)
+    for i in range(min(128, len(entries))):
+        e = entries[i]
+        buf[i * 4] = i
+        buf[i * 4 + 1] = e.red & 0xFF
+        buf[i * 4 + 2] = e.green & 0xFF
+        buf[i * 4 + 3] = e.blue & 0xFF
+    return bytes(buf)
+
+
+def encode_macros(macros: Sequence[MacroEntry]) -> tuple[bytes, bytes]:
+    """Port of `tZ()` in layout-classic-7emdNSzZ.js. Returns `(index_400b, body_bytes)`."""
+    index_buf = bytearray(400)
+    body_parts: list[bytes] = []
+    offset = 400
+    for m in macros:
+        if not (0 <= m.macro_id < 100):
+            raise ValueError(f"macro_id must be 0..99, got {m.macro_id}")
+        if not m.actions:
+            continue
+        word_count = len(m.actions) * 2
+        rec = bytearray(4 + len(m.actions) * 4)
+        rec[0] = word_count & 0xFF
+        rec[1] = (word_count >> 8) & 0xFF
+        for idx, act in enumerate(m.actions):
+            pos = 4 + idx * 4
+            rec[pos] = act.delay_ms & 0xFF
+            rec[pos + 1] = (act.delay_ms >> 8) & 0xFF
+            rec[pos + 2] = act.key_code & 0xFF
+            if act.action_type in (1, 2):
+                flags = 0x90 if act.is_press else 0x10
+            else:
+                flags = 0xB0 if act.is_press else 0x30
+            rec[pos + 3] = flags
+        index_buf[m.macro_id * 4 : m.macro_id * 4 + 4] = offset.to_bytes(4, "little")
+        body_parts.append(bytes(rec))
+        offset += len(rec)
+    return bytes(index_buf), b"".join(body_parts)
+
+
+def encode_game_mode(gm: GameModeInfo) -> bytes:
+    """Port of `mX()` in layout-classic-7emdNSzZ.js (56B payload, preserving unknown bytes)."""
+    buf = bytearray(gm.raw_payload[:56].ljust(56, b"\x00"))
+    buf[1] = (
+        (1 if gm.disable_win_key else 0)
+        | (2 if gm.disable_alt_tab else 0)
+        | (4 if gm.disable_alt_f4 else 0)
+    )
+    buf[2] = gm.fn_switch & 0xFF
+    buf[3] = gm.sleep_time & 0xFF
+    buf[4] = gm.key_delay & 0xFF
+    buf[5] = gm.report_rate & 0xFF
+    buf[6] = gm.system_mode & 0xFF
+    buf[7] = gm.tft_display_time & 0xFF
+    buf[8] = int(round(gm.top_dead_zone * 100)) & 0xFF
+    buf[9] = int(round(gm.bottom_dead_zone * 100)) & 0xFF
+    buf[11] = gm.stability_mode & 0xFF
+    buf[14] = gm.auto_calibration & 0xFF
+    buf[15] = gm.single_key_wakeup & 0xFF
+    buf[16] = gm.push_button_mode & 0xFF
+    buf[17] = gm.nkro_switch & 0xFF
+    buf[18] = gm.wireless_report_rate & 0xFF
+    buf[19] = (gm.wireless_report_rate >> 8) & 0xFF
+    buf[20] = gm.power_mode & 0xFF
+    buf[21] = gm.gamepad_switch & 0xFF
+    buf[22] = gm.gamepad_type & 0xFF
+    buf[23] = gm.office_mode & 0xFF
+    buf[24] = gm.light_position_control & 0xFF
+    return bytes(buf)
+
+
+class HidTransport(Protocol):
+    """Abstract HID report transport so protocol logic works offline with FakeHidTransport."""
+
+    packet_size: int
+
+    def write_report(self, report: bytes) -> int: ...
+    def read_report(self, timeout_ms: int) -> Optional[bytes]: ...
+    def drain(self) -> list[bytes]: ...
+    def close(self) -> None: ...
+
+
+class RealHidTransport:
+    """`hidapi` transport using Report ID 0 (prepends 0x00 on writes)."""
+
+    def __init__(self, path: bytes, packet_size: Optional[int] = None) -> None:
+        import hid
+
+        self._dev = hid.device()
+        self._dev.open_path(path)
+        self._dev.set_nonblocking(False)
+        self.descriptor = (
+            bytes(self._dev.get_report_descriptor()) if hasattr(self._dev, "get_report_descriptor") else b""
+        )
+        in_sz, out_sz = parse_report_sizes(self.descriptor)
+        self.packet_size = packet_size or out_sz or in_sz or 32
+
+    def write_report(self, report: bytes) -> int:
+        return self._dev.write(b"\x00" + report)
+
+    def read_report(self, timeout_ms: int) -> Optional[bytes]:
+        raw = self._dev.read(self.packet_size, timeout_ms=timeout_ms)
+        return bytes(raw) if raw else None
+
+    def drain(self) -> list[bytes]:
+        drained: list[bytes] = []
+        while True:
+            raw = self._dev.read(self.packet_size, timeout_ms=10)
+            if not raw:
+                break
+            drained.append(bytes(raw))
+        return drained
+
+    def close(self) -> None:
+        self._dev.close()
+
+
+class FakeHidTransport:
+    """In-memory replay transport for testing protocol code without hardware."""
+
+    def __init__(
+        self,
+        packet_size: int = 32,
+        responder: Optional[Callable[[bytes], Optional[bytes | list[bytes]]]] = None,
+        scripted_replies: Optional[Sequence[Optional[bytes]]] = None,
+    ) -> None:
+        self.packet_size = packet_size
+        self._responder = responder
+        self._scripted = list(scripted_replies or [])
+        self._rx_queue: list[Optional[bytes]] = []
+        self.sent: list[bytes] = []
+        self.closed = False
+
+    def write_report(self, report: bytes) -> int:
+        self.sent.append(bytes(report))
+        if self._responder is not None:
+            resp = self._responder(bytes(report))
+            if isinstance(resp, list):
+                self._rx_queue.extend(resp)
+            elif resp is not None:
+                self._rx_queue.append(resp)
+        elif self._scripted:
+            self._rx_queue.append(self._scripted.pop(0))
+        return len(report) + 1
+
+    def read_report(self, timeout_ms: int) -> Optional[bytes]:
+        if not self._rx_queue:
+            return None
+        return self._rx_queue.pop(0)
+
+    def drain(self) -> list[bytes]:
+        return []
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class ProtocolTimeoutError(TimeoutError):
+    """Raised when a command receives no matching reply after all retries."""
+
+    def __init__(self, message: str, unexpected_packets: Optional[list[bytes]] = None) -> None:
+        super().__init__(message)
+        self.unexpected_packets = unexpected_packets or []
+
+
+class ProtocolClient:
+    """Chunked request/reply HID client mirroring `$Y()` in layout-classic-7emdNSzZ.js."""
+
+    def __init__(
+        self,
+        transport: HidTransport,
+        logger: Optional[PacketLogger] = None,
+        dry_run: bool = False,
+    ) -> None:
+        self.transport = transport
+        self.logger = logger or PacketLogger()
+        self.dry_run = dry_run
+        self.last_dry_run_packets: list[bytes] = []
+
+    def send_command(
+        self,
+        cmd: int,
+        content_size: int = 24,
+        addr_start: int = 0,
+        data: bytes = b"",
+        timeout_ms: int = 500,
+        max_retries: int = 3,
+        other_header: Optional[Sequence[Optional[int]]] = None,
+        is_need_last_packet_flag: bool = True,
+        check_addr: bool = False,
+        response_cmd: Optional[int] = None,
+        dry_run: Optional[bool] = None,
+    ) -> list[ParsedReply]:
+        assert_cmd_allowed(cmd)
+        effective_dry_run = (self.dry_run if dry_run is None else dry_run) and (cmd in WRITE_CMDS)
+
+        pkt_size = self.transport.packet_size
+        chunk_size = pkt_size - HEADER_SIZE
+        total_packets = max(1, (content_size + chunk_size - 1) // chunk_size)
+        expected_cmd = cmd if response_cmd is None else response_cmd
+
+        if effective_dry_run:
+            planned: list[bytes] = []
+            for idx in range(total_packets):
+                addr = addr_start + idx * chunk_size
+                remaining = content_size - idx * chunk_size
+                length = remaining if idx == total_packets - 1 else chunk_size
+                last_flag = (idx == total_packets - 1) if is_need_last_packet_flag else False
+                chunk_payload = data[idx * chunk_size : (idx + 1) * chunk_size] if data else b""
+                req = build_request(
+                    cmd=cmd,
+                    length=length,
+                    addr=addr,
+                    payload=chunk_payload,
+                    packet_size=pkt_size,
+                    other_header=other_header,
+                    is_last_packet=last_flag,
+                )
+                planned.append(req)
+                self.logger.record("DRY_TX", req, cmd=cmd, note=f"dry-run chunk {idx + 1}/{total_packets}")
+            self.last_dry_run_packets = planned
+            return []
+
+        for stale in self.transport.drain():
+            self.logger.record("RX", stale, note="drained stale")
+
+        replies: list[ParsedReply] = []
+        unexpected: list[bytes] = []
+
+        for idx in range(total_packets):
+            addr = addr_start + idx * chunk_size
+            remaining = content_size - idx * chunk_size
+            length = remaining if idx == total_packets - 1 else chunk_size
+            last_flag = (idx == total_packets - 1) if is_need_last_packet_flag else False
+            chunk_payload = data[idx * chunk_size : (idx + 1) * chunk_size] if data else b""
+
+            req = build_request(
+                cmd=cmd,
+                length=length,
+                addr=addr,
+                payload=chunk_payload,
+                packet_size=pkt_size,
+                other_header=other_header,
+                is_last_packet=last_flag,
+            )
+
+            matched: Optional[ParsedReply] = None
+            for attempt in range(max_retries + 1):
+                note = f"chunk {idx + 1}/{total_packets}" + (f" retry {attempt}" if attempt else "")
+                self.logger.record("TX", req, cmd=cmd, note=note)
+                self.transport.write_report(req)
+
+                deadline = time.monotonic() + (timeout_ms / 1000.0)
+                while True:
+                    rem_ms = int((deadline - time.monotonic()) * 1000)
+                    if rem_ms <= 0:
+                        break
+                    raw = self.transport.read_report(min(rem_ms, 200))
+                    if raw is None:
+                        if isinstance(self.transport, FakeHidTransport):
+                            break
+                        continue
+                    parsed = parse_reply(raw)
+                    if parsed and parsed.cmd == expected_cmd and (not check_addr or parsed.addr == addr):
+                        self.logger.record("RX", raw, cmd=parsed.cmd, note=f"chunk {idx + 1}/{total_packets}")
+                        matched = parsed
+                        break
+                    self.logger.record("RX", raw, note="unexpected packet")
+                    unexpected.append(raw)
+
+                if matched is not None:
+                    break
+
+            if matched is None:
+                raise ProtocolTimeoutError(
+                    f"No matching 0x55 0x{expected_cmd:02X} reply for {cmd_name(cmd)} "
+                    f"(chunk {idx + 1}/{total_packets}) after {max_retries + 1} attempts",
+                    unexpected_packets=unexpected,
+                )
+            replies.append(matched)
+
+        return replies
+
+    def _read_bytes(
+        self,
+        cmd: int,
+        content_size: int,
+        addr_start: int = 0,
+        timeout_ms: int = 500,
+        max_retries: int = 3,
+    ) -> bytes:
+        replies = self.send_command(
+            cmd=cmd,
+            content_size=content_size,
+            addr_start=addr_start,
+            timeout_ms=timeout_ms,
+            max_retries=max_retries,
+        )
+        return b"".join(r.data for r in replies)[:content_size]
+
+    def get_device_info(self, timeout_ms: int = 1000, max_retries: int = 3) -> DeviceInfo:
+        return decode_device_info(self._read_bytes(Cmd.GET_DEVICE_INFO, 48, timeout_ms=timeout_ms, max_retries=max_retries))
+
+    def get_game_mode(self, timeout_ms: int = 1000, max_retries: int = 3) -> GameModeInfo:
+        return decode_game_mode(self._read_bytes(Cmd.GET_GAME_MODE, 56, timeout_ms=timeout_ms, max_retries=max_retries))
+
+    def get_key_matrix(self, timeout_ms: int = 1000, max_retries: int = 3) -> tuple[list[KeySlot], bytes]:
+        raw = self._read_bytes(Cmd.GET_KEY, 512, timeout_ms=timeout_ms, max_retries=max_retries)
+        return decode_key_matrix(raw), raw
+
+    def get_fn_key_matrix(self, timeout_ms: int = 1000, max_retries: int = 3) -> tuple[list[KeySlot], bytes]:
+        raw = self._read_bytes(Cmd.GET_FN_KEY, 512, timeout_ms=timeout_ms, max_retries=max_retries)
+        return decode_key_matrix(raw), raw
+
+    def get_default_fn_key_matrix(
+        self, timeout_ms: int = 1000, max_retries: int = 1
+    ) -> tuple[Optional[list[KeySlot]], Optional[bytes]]:
+        try:
+            raw = self._read_bytes(
+                Cmd.GET_DEFAULT_FN_KEY_MATRIX, 512, timeout_ms=timeout_ms, max_retries=max_retries
+            )
+            return decode_key_matrix(raw), raw
+        except ProtocolTimeoutError:
+            return None, None
+
+    def get_led_effect(self, timeout_ms: int = 1000, max_retries: int = 3) -> LedEffect:
+        return decode_led_effect(self._read_bytes(Cmd.GET_LED_EFFECT, 16, timeout_ms=timeout_ms, max_retries=max_retries))
+
+    def get_custom_led_data(self, timeout_ms: int = 1000, max_retries: int = 3) -> tuple[list[CustomLedEntry], bytes]:
+        raw = self._read_bytes(Cmd.GET_CUSTOM_LED_DATA, 512, timeout_ms=timeout_ms, max_retries=max_retries)
+        return decode_custom_led(raw), raw
+
+    def get_macros(self, timeout_ms: int = 1000, max_retries: int = 3) -> tuple[list[MacroEntry], bytes]:
+        index_raw = self._read_bytes(Cmd.GET_MACRO, 400, addr_start=0, timeout_ms=timeout_ms, max_retries=max_retries)
+        macros: list[MacroEntry] = []
+        for macro_id in range(100):
+            offset = int.from_bytes(index_raw[macro_id * 4 : macro_id * 4 + 4], "little")
+            if offset == 0:
+                continue
+            hdr = self._read_bytes(Cmd.GET_MACRO, 4, addr_start=offset, timeout_ms=timeout_ms, max_retries=max_retries)
+            word_count = hdr[0] | (hdr[1] << 8)
+            action_count = word_count // 2
+            actions: list[MacroAction] = []
+            if action_count > 0:
+                body = self._read_bytes(
+                    Cmd.GET_MACRO,
+                    action_count * 4,
+                    addr_start=offset + 4,
+                    timeout_ms=timeout_ms,
+                    max_retries=max_retries,
+                )
+                for i in range(action_count):
+                    chunk = body[i * 4 : i * 4 + 4]
+                    delay_ms = chunk[0] | (chunk[1] << 8)
+                    key_code = chunk[2]
+                    flags = chunk[3]
+                    actions.append(
+                        MacroAction(
+                            is_press=bool(flags & 0x80),
+                            action_type=(flags >> 4) & 0x07,
+                            key_code=key_code,
+                            delay_ms=delay_ms,
+                        )
+                    )
+            macros.append(MacroEntry(macro_id=macro_id, offset=offset, actions=actions))
+        return macros, index_raw
+
+    def read_full_config(self, timeout_ms: int = 1000) -> FullConfigDump:
+        info = self.get_device_info(timeout_ms=timeout_ms)
+        t_ms = max(timeout_ms, 2000) if info.frame_version == 1 else timeout_ms
+        game_mode = self.get_game_mode(timeout_ms=t_ms)
+        keys, raw_keys = self.get_key_matrix(timeout_ms=t_ms)
+        fn_keys, raw_fn = self.get_fn_key_matrix(timeout_ms=t_ms)
+        def_fn, raw_def_fn = self.get_default_fn_key_matrix(timeout_ms=t_ms)
+        led_effect = self.get_led_effect(timeout_ms=t_ms)
+        custom_led, raw_custom_led = self.get_custom_led_data(timeout_ms=t_ms)
+        macros, raw_macro_idx = self.get_macros(timeout_ms=t_ms)
+        return FullConfigDump(
+            device_info=info,
+            game_mode=game_mode,
+            key_matrix=keys,
+            fn_key_matrix=fn_keys,
+            default_fn_key_matrix=def_fn,
+            led_effect=led_effect,
+            custom_led=custom_led,
+            macros=macros,
+            raw_key_matrix=raw_keys,
+            raw_fn_key_matrix=raw_fn,
+            raw_default_fn_key_matrix=raw_def_fn,
+            raw_custom_led=raw_custom_led,
+            raw_macro_index=raw_macro_idx,
+        )
+
+    # --- Safe write methods (all respect dry_run) ---
+
+    def set_key_matrix(
+        self,
+        slots: Sequence[KeySlot],
+        timeout_ms: int = 1000,
+        max_retries: int = 3,
+        dry_run: Optional[bool] = None,
+    ) -> list[bytes]:
+        raw = encode_key_matrix(slots)
+        self.send_command(
+            cmd=Cmd.SET_KEY,
+            content_size=512,
+            data=raw,
+            timeout_ms=timeout_ms,
+            max_retries=max_retries,
+            dry_run=dry_run,
+        )
+        return list(self.last_dry_run_packets) if (self.dry_run if dry_run is None else dry_run) else []
+
+    def set_single_key(
+        self,
+        slot_index: int,
+        new_slot: KeySlot,
+        verify: bool = True,
+        timeout_ms: int = 1000,
+        dry_run: Optional[bool] = None,
+    ) -> list[bytes]:
+        """Read-modify-write a single base keymap slot, preserving all 127 other slots."""
+        if not (0 <= slot_index < 128):
+            raise ValueError(f"slot_index must be 0..127, got {slot_index}")
+        slots, _ = self.get_key_matrix(timeout_ms=timeout_ms)
+        updated = list(slots)
+        updated[slot_index] = new_slot
+        effective_dry = self.dry_run if dry_run is None else dry_run
+        planned = self.set_key_matrix(updated, timeout_ms=timeout_ms, dry_run=effective_dry)
+        if not effective_dry and verify:
+            readback, _ = self.get_key_matrix(timeout_ms=timeout_ms)
+            if readback[slot_index] != new_slot:
+                raise RuntimeError(
+                    f"SET_KEY verify failed on slot {slot_index}: expected {new_slot}, got {readback[slot_index]}"
+                )
+        return planned
+
+    def set_fn_key_matrix(
+        self,
+        slots: Sequence[KeySlot],
+        timeout_ms: int = 1000,
+        max_retries: int = 3,
+        dry_run: Optional[bool] = None,
+    ) -> list[bytes]:
+        raw = encode_key_matrix(slots)
+        self.send_command(
+            cmd=Cmd.SET_FN_KEY,
+            content_size=512,
+            data=raw,
+            timeout_ms=timeout_ms,
+            max_retries=max_retries,
+            dry_run=dry_run,
+        )
+        return list(self.last_dry_run_packets) if (self.dry_run if dry_run is None else dry_run) else []
+
+    def set_single_fn_key(
+        self,
+        slot_index: int,
+        new_slot: KeySlot,
+        verify: bool = True,
+        timeout_ms: int = 1000,
+        dry_run: Optional[bool] = None,
+    ) -> list[bytes]:
+        """Read-modify-write a single Fn layer slot, preserving all 127 other slots."""
+        if not (0 <= slot_index < 128):
+            raise ValueError(f"slot_index must be 0..127, got {slot_index}")
+        slots, _ = self.get_fn_key_matrix(timeout_ms=timeout_ms)
+        updated = list(slots)
+        updated[slot_index] = new_slot
+        effective_dry = self.dry_run if dry_run is None else dry_run
+        planned = self.set_fn_key_matrix(updated, timeout_ms=timeout_ms, dry_run=effective_dry)
+        if not effective_dry and verify:
+            readback, _ = self.get_fn_key_matrix(timeout_ms=timeout_ms)
+            if readback[slot_index] != new_slot:
+                raise RuntimeError(
+                    f"SET_FN_KEY verify failed on slot {slot_index}: expected {new_slot}, got {readback[slot_index]}"
+                )
+        return planned
+
+    def set_led_effect(
+        self,
+        effect: LedEffect,
+        verify: bool = True,
+        timeout_ms: int = 1000,
+        max_retries: int = 3,
+        dry_run: Optional[bool] = None,
+    ) -> list[bytes]:
+        raw = encode_led_effect(effect)
+        effective_dry = self.dry_run if dry_run is None else dry_run
+        self.send_command(
+            cmd=Cmd.SET_LED_EFFECT,
+            content_size=16,
+            data=raw,
+            timeout_ms=timeout_ms,
+            max_retries=max_retries,
+            dry_run=effective_dry,
+        )
+        planned = list(self.last_dry_run_packets) if effective_dry else []
+        if not effective_dry and verify:
+            rb = self.get_led_effect(timeout_ms=timeout_ms)
+            # Some firmware modes normalize RGB/colorMode (e.g. rainbow modes force colorMode=1),
+            # so verify mode, brightness, and speed strictly.
+            if (rb.mode, rb.brightness, rb.speed) != (raw[0], raw[9], raw[10]):
+                raise RuntimeError(f"SET_LED_EFFECT verify mismatch: sent {effect}, read {rb}")
+        return planned
+
+    def set_custom_led_data(
+        self,
+        entries: Sequence[CustomLedEntry],
+        timeout_ms: int = 2000,
+        max_retries: int = 3,
+        dry_run: Optional[bool] = None,
+    ) -> list[bytes]:
+        raw = encode_custom_led(entries)
+        effective_dry = self.dry_run if dry_run is None else dry_run
+        self.send_command(
+            cmd=Cmd.SET_CUSTOM_LED_DATA,
+            content_size=512,
+            data=raw,
+            timeout_ms=timeout_ms,
+            max_retries=max_retries,
+            dry_run=effective_dry,
+        )
+        return list(self.last_dry_run_packets) if effective_dry else []
+
+    def set_macros(
+        self,
+        macros: Sequence[MacroEntry],
+        timeout_ms: int = 1000,
+        max_retries: int = 3,
+        dry_run: Optional[bool] = None,
+    ) -> list[bytes]:
+        index_raw, body_raw = encode_macros(macros)
+        effective_dry = self.dry_run if dry_run is None else dry_run
+        planned: list[bytes] = []
+        self.send_command(
+            cmd=Cmd.SET_MACRO,
+            content_size=400,
+            addr_start=0,
+            data=index_raw,
+            is_need_last_packet_flag=False,
+            timeout_ms=timeout_ms,
+            max_retries=max_retries,
+            dry_run=effective_dry,
+        )
+        if effective_dry:
+            planned.extend(self.last_dry_run_packets)
+        if body_raw:
+            self.send_command(
+                cmd=Cmd.SET_MACRO,
+                content_size=len(body_raw),
+                addr_start=400,
+                data=body_raw,
+                is_need_last_packet_flag=True,
+                timeout_ms=timeout_ms,
+                max_retries=max_retries,
+                dry_run=effective_dry,
+            )
+            if effective_dry:
+                planned.extend(self.last_dry_run_packets)
+        return planned
+
+    def set_game_mode(
+        self,
+        gm: GameModeInfo,
+        timeout_ms: int = 1000,
+        max_retries: int = 3,
+        dry_run: Optional[bool] = None,
+    ) -> list[bytes]:
+        raw = encode_game_mode(gm)
+        effective_dry = self.dry_run if dry_run is None else dry_run
+        self.send_command(
+            cmd=Cmd.SET_GAME_MODE,
+            content_size=56,
+            data=raw,
+            timeout_ms=timeout_ms,
+            max_retries=max_retries,
+            dry_run=effective_dry,
+        )
+        return list(self.last_dry_run_packets) if effective_dry else []
+
+    def restore_config(
+        self,
+        dump: FullConfigDump,
+        timeout_ms: int = 1000,
+        dry_run: Optional[bool] = None,
+    ) -> list[bytes]:
+        """Restore keymap, Fn layer, lighting, custom LEDs, macros, and game mode from a backup."""
+        planned: list[bytes] = []
+        planned.extend(self.set_key_matrix(dump.key_matrix, timeout_ms=timeout_ms, dry_run=dry_run))
+        planned.extend(self.set_fn_key_matrix(dump.fn_key_matrix, timeout_ms=timeout_ms, dry_run=dry_run))
+        planned.extend(self.set_led_effect(dump.led_effect, verify=False, timeout_ms=timeout_ms, dry_run=dry_run))
+        planned.extend(self.set_custom_led_data(dump.custom_led, timeout_ms=max(timeout_ms, 2000), dry_run=dry_run))
+        planned.extend(self.set_macros(dump.macros, timeout_ms=timeout_ms, dry_run=dry_run))
+        planned.extend(self.set_game_mode(dump.game_mode, timeout_ms=timeout_ms, dry_run=dry_run))
+        return planned
+
+
+def find_driver_interfaces(
+    vid: int = VENDOR_ID,
+    pids: Sequence[int] = KNOWN_PRODUCT_IDS,
+) -> list[dict]:
+    """Enumerate vendor HID interfaces matching the driver's usage pages (USB `0xff68` first, then 2.4G `0xff60`)."""
+    import hid
+
+    pid_rank = {pid: idx for idx, pid in enumerate(pids)}
+    matches = [
+        d
+        for d in hid.enumerate()
+        if d["vendor_id"] == vid and d["product_id"] in pid_rank and d["usage_page"] in DRIVER_USAGE_PAGES
+    ]
+    matches.sort(key=lambda d: (pid_rank[d["product_id"]], d["interface_number"]))
+    return matches
+
+
+def connect_first_responding(
+    logger: Optional[PacketLogger] = None,
+    vid: int = VENDOR_ID,
+    pids: Sequence[int] = KNOWN_PRODUCT_IDS,
+    timeout_ms: int = 800,
+    retries: int = 1,
+) -> tuple[RealHidTransport, ProtocolClient, dict, DeviceInfo]:
+    """Open the first matching MK87 Pro interface (USB or 2.4G) that answers `GET_DEVICE_INFO`."""
+    candidates = find_driver_interfaces(vid=vid, pids=pids)
+    if not candidates:
+        raise RuntimeError(
+            f"No MK87 Pro driver HID interfaces found for VID 0x{vid:04x} PIDs {[hex(p) for p in pids]}"
+        )
+    last_err: Optional[Exception] = None
+    for dev in candidates:
+        transport: Optional[RealHidTransport] = None
+        try:
+            transport = RealHidTransport(dev["path"])
+            client = ProtocolClient(transport, logger=logger)
+            info = client.get_device_info(timeout_ms=timeout_ms, max_retries=retries)
+            return transport, client, dev, info
+        except Exception as exc:
+            last_err = exc
+            if transport is not None:
+                transport.close()
+    raise RuntimeError(f"No candidate interface answered GET_DEVICE_INFO: {last_err}")
