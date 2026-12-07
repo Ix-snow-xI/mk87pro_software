@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import IntEnum
 from pathlib import Path
-from typing import Callable, Optional, Protocol, Sequence
+from typing import AbstractSet, Callable, Optional, Protocol, Sequence
 import time
 
 VENDOR_ID = 0x0C45
@@ -94,14 +94,76 @@ WRITE_CMDS = frozenset(
     }
 )
 
-FORBIDDEN_CMDS = frozenset({0x0F, 0x4F, *range(0x80, 0x90)})
+FORBIDDEN_CMDS = frozenset({0x0F, 0x4F, *range(0x80, 0x100)})
+ALLOWED_TX_CMDS = frozenset(c.value for c in Cmd if c != Cmd.SET_LED_USER_ANIMATION)
+VALID_REPORT_SIZES = frozenset({32, 64, TFT_BULK_REPORT_SIZE})
+MAX_RETRIES = 3
 
 
 def assert_cmd_allowed(cmd: int) -> None:
     if cmd in FORBIDDEN_CMDS:
         raise PermissionError(f"Command 0x{cmd:02X} is permanently forbidden (factory reset / OTA / flash).")
-    if cmd not in CMD_NAMES:
+    if cmd not in ALLOWED_TX_CMDS:
         raise ValueError(f"Unknown or unverified command 0x{cmd:02X}; refusing to send guessed command.")
+
+
+def guard(
+    packet: bytes,
+    *,
+    expected_length: Optional[int] = None,
+    allowed_cmds: Optional[AbstractSet[int]] = None,
+) -> bytes:
+    """Single mandatory packet gatekeeper before any HID write.
+
+    Verifies:
+    - packet is bytes/bytearray and has valid HID report length
+    - header byte 0 is 0xAA
+    - command byte 1 is not 0x0F, 0x4F, or >= 0x80
+    - command byte 1 is in the allow-list (verified commands)
+    """
+    if not isinstance(packet, (bytes, bytearray)):
+        raise TypeError(f"Packet must be bytes or bytearray, got {type(packet).__name__}")
+    raw = bytes(packet)
+    if len(raw) < HEADER_SIZE:
+        raise ValueError(f"Packet too short ({len(raw)}B < {HEADER_SIZE}B header)")
+    if expected_length is not None:
+        if len(raw) != expected_length:
+            raise ValueError(f"Packet length {len(raw)}B does not match expected {expected_length}B")
+    elif len(raw) not in VALID_REPORT_SIZES:
+        raise ValueError(f"Unexpected packet length {len(raw)}B (expected one of {sorted(VALID_REPORT_SIZES)})")
+
+    if raw[0] != REQ_HEADER:
+        raise ValueError(f"Invalid packet header 0x{raw[0]:02X}; expected 0x{REQ_HEADER:02X}")
+
+    cmd = raw[1]
+    if cmd in FORBIDDEN_CMDS:
+        raise PermissionError(f"Command 0x{cmd:02X} is permanently forbidden (factory reset / OTA / flash).")
+    allow = ALLOWED_TX_CMDS if allowed_cmds is None else allowed_cmds
+    if cmd not in allow:
+        raise ValueError(f"Command 0x{cmd:02X} is not in the allow-list; refusing to send.")
+    return raw
+
+
+def verify_hid_identity(
+    vid: int,
+    pid: int,
+    usage_page: int,
+    *,
+    allowed_pids: Sequence[int] = KNOWN_PRODUCT_IDS,
+    allowed_usage_pages: Sequence[int] = (*DRIVER_USAGE_PAGES, TFT_BULK_USAGE_PAGE),
+) -> None:
+    """Verify VID/PID and HID usage page before opening or sending to an interface."""
+    if vid != VENDOR_ID:
+        raise PermissionError(f"Refusing HID device with unexpected VID 0x{vid:04X} (expected 0x{VENDOR_ID:04X})")
+    if pid not in allowed_pids:
+        raise PermissionError(
+            f"Refusing HID device with unexpected PID 0x{pid:04X} (expected {[hex(p) for p in allowed_pids]})"
+        )
+    if usage_page not in allowed_usage_pages:
+        raise PermissionError(
+            f"Refusing HID interface with unexpected usage_page 0x{usage_page:04X} "
+            f"(expected {[hex(u) for u in allowed_usage_pages]})"
+        )
 
 
 def classify_async_packet(packet: bytes) -> Optional[str]:
@@ -701,8 +763,32 @@ class HidTransport(Protocol):
 class RealHidTransport:
     """`hidapi` transport using Report ID 0 (prepends 0x00 on writes)."""
 
-    def __init__(self, path: bytes, packet_size: Optional[int] = None) -> None:
+    def __init__(
+        self,
+        path: bytes,
+        packet_size: Optional[int] = None,
+        allowed_pids: Sequence[int] = KNOWN_PRODUCT_IDS,
+        allowed_usage_pages: Sequence[int] = (*DRIVER_USAGE_PAGES, TFT_BULK_USAGE_PAGE),
+    ) -> None:
         import hid
+
+        matched = [d for d in hid.enumerate() if d.get("path") == path]
+        if not matched:
+            raise PermissionError("Refusing to open unknown HID path not present in hid.enumerate().")
+        info = matched[0]
+        self.vid: int = int(info["vendor_id"])
+        self.pid: int = int(info["product_id"])
+        self.usage_page: int = int(info["usage_page"])
+        self.interface_number: int = int(info["interface_number"])
+        self._allowed_pids = tuple(allowed_pids)
+        self._allowed_usage_pages = tuple(allowed_usage_pages)
+        verify_hid_identity(
+            self.vid,
+            self.pid,
+            self.usage_page,
+            allowed_pids=self._allowed_pids,
+            allowed_usage_pages=self._allowed_usage_pages,
+        )
 
         self._dev = hid.device()
         self._dev.open_path(path)
@@ -714,7 +800,15 @@ class RealHidTransport:
         self.packet_size = packet_size or out_sz or in_sz or 32
 
     def write_report(self, report: bytes) -> int:
-        return self._dev.write(b"\x00" + report)
+        verify_hid_identity(
+            self.vid,
+            self.pid,
+            self.usage_page,
+            allowed_pids=self._allowed_pids,
+            allowed_usage_pages=self._allowed_usage_pages,
+        )
+        safe_report = guard(report, expected_length=self.packet_size)
+        return self._dev.write(b"\x00" + safe_report)
 
     def read_report(self, timeout_ms: int) -> Optional[bytes]:
         raw = self._dev.read(self.packet_size, timeout_ms=timeout_ms)
@@ -750,16 +844,17 @@ class FakeHidTransport:
         self.closed = False
 
     def write_report(self, report: bytes) -> int:
-        self.sent.append(bytes(report))
+        safe_report = guard(report, expected_length=self.packet_size)
+        self.sent.append(safe_report)
         if self._responder is not None:
-            resp = self._responder(bytes(report))
+            resp = self._responder(safe_report)
             if isinstance(resp, list):
                 self._rx_queue.extend(resp)
             elif resp is not None:
                 self._rx_queue.append(resp)
         elif self._scripted:
             self._rx_queue.append(self._scripted.pop(0))
-        return len(report) + 1
+        return len(safe_report) + 1
 
     def read_report(self, timeout_ms: int) -> Optional[bytes]:
         if not self._rx_queue:
@@ -810,6 +905,10 @@ class ProtocolClient:
         dry_run: Optional[bool] = None,
     ) -> list[ParsedReply]:
         assert_cmd_allowed(cmd)
+        if timeout_ms <= 0:
+            raise ValueError(f"timeout_ms must be > 0, got {timeout_ms}")
+        if not (0 <= max_retries <= MAX_RETRIES):
+            raise ValueError(f"max_retries must be between 0 and {MAX_RETRIES}, got {max_retries}")
         effective_dry_run = (self.dry_run if dry_run is None else dry_run) and (cmd in WRITE_CMDS)
 
         pkt_size = self.transport.packet_size
@@ -825,14 +924,17 @@ class ProtocolClient:
                 length = remaining if idx == total_packets - 1 else chunk_size
                 last_flag = (idx == total_packets - 1) if is_need_last_packet_flag else False
                 chunk_payload = data[idx * chunk_size : (idx + 1) * chunk_size] if data else b""
-                req = build_request(
-                    cmd=cmd,
-                    length=length,
-                    addr=addr,
-                    payload=chunk_payload,
-                    packet_size=pkt_size,
-                    other_header=other_header,
-                    is_last_packet=last_flag,
+                req = guard(
+                    build_request(
+                        cmd=cmd,
+                        length=length,
+                        addr=addr,
+                        payload=chunk_payload,
+                        packet_size=pkt_size,
+                        other_header=other_header,
+                        is_last_packet=last_flag,
+                    ),
+                    expected_length=pkt_size,
                 )
                 planned.append(req)
                 self.logger.record("DRY_TX", req, cmd=cmd, note=f"dry-run chunk {idx + 1}/{total_packets}")
@@ -852,14 +954,17 @@ class ProtocolClient:
             last_flag = (idx == total_packets - 1) if is_need_last_packet_flag else False
             chunk_payload = data[idx * chunk_size : (idx + 1) * chunk_size] if data else b""
 
-            req = build_request(
-                cmd=cmd,
-                length=length,
-                addr=addr,
-                payload=chunk_payload,
-                packet_size=pkt_size,
-                other_header=other_header,
-                is_last_packet=last_flag,
+            req = guard(
+                build_request(
+                    cmd=cmd,
+                    length=length,
+                    addr=addr,
+                    payload=chunk_payload,
+                    packet_size=pkt_size,
+                    other_header=other_header,
+                    is_last_packet=last_flag,
+                ),
+                expected_length=pkt_size,
             )
 
             matched: Optional[ParsedReply] = None
@@ -1430,6 +1535,10 @@ def open_tft_bulk_transport(
     pid: int = USB_PRODUCT_ID,
 ) -> tuple[RealHidTransport, TftBulkEndpointInfo]:
     """Open the USB 0c45:8047 interface whose report descriptor allows 4104B output reports."""
+    if vid != VENDOR_ID or pid != USB_PRODUCT_ID:
+        raise PermissionError(
+            f"TFT upload only permitted on USB {VENDOR_ID:04x}:{USB_PRODUCT_ID:04x}, got {vid:04x}:{pid:04x}"
+        )
     endpoints = inspect_tft_bulk_endpoints(vid=vid, pids=(pid,))
     valid = [ep for ep in endpoints if ep.output_report_bytes == TFT_BULK_REPORT_SIZE]
     if not valid:
@@ -1438,6 +1547,13 @@ def open_tft_bulk_transport(
             "Connect the keyboard over USB cable (2.4G dongle is not supported for TFT upload)."
         )
     ep = valid[0]
+    verify_hid_identity(
+        ep.vendor_id,
+        ep.product_id,
+        ep.usage_page,
+        allowed_pids=(USB_PRODUCT_ID,),
+        allowed_usage_pages=(TFT_BULK_USAGE_PAGE, *DRIVER_USAGE_PAGES),
+    )
     import hid
 
     for d in hid.enumerate():
@@ -1447,7 +1563,15 @@ def open_tft_bulk_transport(
             and d["interface_number"] == ep.interface_number
             and d["usage_page"] == ep.usage_page
         ):
-            return RealHidTransport(d["path"], packet_size=TFT_BULK_REPORT_SIZE), ep
+            return (
+                RealHidTransport(
+                    d["path"],
+                    packet_size=TFT_BULK_REPORT_SIZE,
+                    allowed_pids=(USB_PRODUCT_ID,),
+                    allowed_usage_pages=(ep.usage_page,),
+                ),
+                ep,
+            )
     raise RuntimeError("Matched TFT bulk HID interface disappeared before opening.")
 
 
@@ -1471,7 +1595,11 @@ def upload_tft_user_animation(
     Stops immediately on missing ACK or cancellation.
     """
     assert_cmd_allowed(Cmd.SET_TFT_USER_ANIMATION)
-    packets = build_tft_user_animation_packets(payload)
+    if timeout_ms <= 0:
+        raise ValueError(f"timeout_ms must be > 0, got {timeout_ms}")
+    if not (0 <= max_retries <= MAX_RETRIES):
+        raise ValueError(f"max_retries must be between 0 and {MAX_RETRIES}, got {max_retries}")
+    packets = [guard(pkt, expected_length=TFT_BULK_REPORT_SIZE) for pkt in build_tft_user_animation_packets(payload)]
     total = len(packets)
     log = logger or PacketLogger()
 

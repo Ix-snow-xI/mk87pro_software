@@ -7,7 +7,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -199,8 +199,11 @@ def _build_demo_transport() -> FakeHidTransport:
 
 
 class MainWindow(QMainWindow):
+    _packet_log_line = Signal(str)
+
     def __init__(self, demo_mode: bool = False, auto_connect: bool = True) -> None:
         super().__init__()
+        self._packet_log_line.connect(self._append_log_line)
         self.setWindowTitle("MK87 Pro Configurator")
         self.resize(1120, 780)
         self.setStyleSheet(APP_STYLESHEET)
@@ -596,8 +599,11 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------ Connection & polling
 
     def _on_packet_logged(self, entry: PacketLogEntry) -> None:
+        self._packet_log_line.emit(entry.format_line())
+
+    def _append_log_line(self, line: str) -> None:
         if hasattr(self, "log_text"):
-            self.log_text.appendPlainText(entry.format_line())
+            self.log_text.appendPlainText(line)
 
     def _on_dry_run_toggled(self, checked: bool) -> None:
         self._manager.set_dry_run(checked)

@@ -6,7 +6,7 @@ from dataclasses import asdict
 from datetime import datetime, timezone
 import json
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
 from mk87pro.protocol import (
     CustomLedEntry,
@@ -78,28 +78,131 @@ def dump_to_dict(dump: FullConfigDump) -> dict[str, Any]:
     }
 
 
-def dict_to_dump(data: dict[str, Any]) -> FullConfigDump:
-    """Reconstruct a `FullConfigDump` from a saved backup JSON dict."""
-    if data.get("schema_version") != BACKUP_SCHEMA_VERSION:
-        raise ValueError(f"Unsupported backup schema_version: {data.get('schema_version')}")
+def _require_dict(val: Any, name: str) -> dict[str, Any]:
+    if not isinstance(val, dict):
+        raise ValueError(f"Expected object for {name}, got {type(val).__name__}")
+    return val
 
-    dev_raw = bytes.fromhex(data["device_info"]["raw_hex"])
-    gm_raw = bytes.fromhex(data["game_mode"]["raw_hex"])
-    led_raw = bytes.fromhex(data["led_effect"]["raw_hex"])
-    key_raw = bytes.fromhex(data["key_matrix"]["raw_hex"])
-    fn_raw = bytes.fromhex(data["fn_key_matrix"]["raw_hex"])
-    def_fn_block = data.get("default_fn_key_matrix")
+
+def _require_hex(val: Any, name: str, *, exact_bytes: Optional[int] = None, min_bytes: int = 1) -> bytes:
+    if not isinstance(val, str):
+        raise ValueError(f"Expected hex string for {name}, got {type(val).__name__}")
+    try:
+        raw = bytes.fromhex(val)
+    except ValueError as exc:
+        raise ValueError(f"Invalid hex in {name}: {exc}") from exc
+    if exact_bytes is not None and len(raw) != exact_bytes:
+        raise ValueError(f"{name} must be {exact_bytes} bytes, got {len(raw)}")
+    if len(raw) < min_bytes:
+        raise ValueError(f"{name} must be at least {min_bytes} bytes, got {len(raw)}")
+    return raw
+
+
+def _require_int(val: Any, name: str, *, min_val: int = 0, max_val: int = 0xFFFFFFFF) -> int:
+    if isinstance(val, bool) or not isinstance(val, int):
+        raise ValueError(f"Expected integer for {name}, got {type(val).__name__}")
+    if val < min_val or val > max_val:
+        raise ValueError(f"{name} out of range [{min_val}, {max_val}]: {val}")
+    return val
+
+
+def validate_backup_dict(data: Any) -> dict[str, Any]:
+    """Strictly validate a backup/profile JSON object before decoding or applying."""
+    root = _require_dict(data, "backup")
+    if root.get("schema_version") != BACKUP_SCHEMA_VERSION:
+        raise ValueError(f"Unsupported backup schema_version: {root.get('schema_version')}")
+
+    dev = _require_dict(root.get("device_info"), "device_info")
+    _require_hex(dev.get("raw_hex"), "device_info.raw_hex", min_bytes=38)
+
+    gm = _require_dict(root.get("game_mode"), "game_mode")
+    _require_hex(gm.get("raw_hex"), "game_mode.raw_hex", min_bytes=25)
+
+    led = _require_dict(root.get("led_effect"), "led_effect")
+    _require_hex(led.get("raw_hex"), "led_effect.raw_hex", min_bytes=16)
+
+    km = _require_dict(root.get("key_matrix"), "key_matrix")
+    _require_hex(km.get("raw_hex"), "key_matrix.raw_hex", exact_bytes=512)
+    if "slots" in km:
+        slots = km["slots"]
+        if not isinstance(slots, list) or len(slots) != 128:
+            raise ValueError("key_matrix.slots must be a list of 128 entries")
+        for idx, slot in enumerate(slots):
+            if not isinstance(slot, list) or len(slot) != 4:
+                raise ValueError(f"key_matrix.slots[{idx}] must be a 4-element list")
+            for b_idx, byte_val in enumerate(slot):
+                _require_int(byte_val, f"key_matrix.slots[{idx}][{b_idx}]", min_val=0, max_val=255)
+
+    fn = _require_dict(root.get("fn_key_matrix"), "fn_key_matrix")
+    _require_hex(fn.get("raw_hex"), "fn_key_matrix.raw_hex", exact_bytes=512)
+
+    def_fn = root.get("default_fn_key_matrix")
+    if def_fn is not None:
+        def_fn_obj = _require_dict(def_fn, "default_fn_key_matrix")
+        _require_hex(def_fn_obj.get("raw_hex"), "default_fn_key_matrix.raw_hex", exact_bytes=512)
+
+    cled = _require_dict(root.get("custom_led"), "custom_led")
+    _require_hex(cled.get("raw_hex"), "custom_led.raw_hex", min_bytes=512)
+
+    macros = _require_dict(root.get("macros"), "macros")
+    _require_hex(macros.get("index_raw_hex"), "macros.index_raw_hex", min_bytes=1)
+    items = macros.get("items")
+    if not isinstance(items, list):
+        raise ValueError("macros.items must be a list")
+    for idx, item in enumerate(items):
+        m_obj = _require_dict(item, f"macros.items[{idx}]")
+        _require_int(m_obj.get("macro_id"), f"macros.items[{idx}].macro_id", min_val=0, max_val=255)
+        _require_int(m_obj.get("offset"), f"macros.items[{idx}].offset", min_val=0, max_val=0xFFFF)
+        actions = m_obj.get("actions")
+        if not isinstance(actions, list):
+            raise ValueError(f"macros.items[{idx}].actions must be a list")
+        for a_idx, act in enumerate(actions):
+            a_obj = _require_dict(act, f"macros.items[{idx}].actions[{a_idx}]")
+            if not isinstance(a_obj.get("is_press"), bool):
+                raise ValueError(
+                    f"Expected bool for macros.items[{idx}].actions[{a_idx}].is_press, "
+                    f"got {type(a_obj.get('is_press')).__name__}"
+                )
+            _require_int(
+                a_obj.get("action_type"), f"macros.items[{idx}].actions[{a_idx}].action_type", min_val=0, max_val=255
+            )
+            _require_int(a_obj.get("key_code"), f"macros.items[{idx}].actions[{a_idx}].key_code", min_val=0, max_val=255)
+            _require_int(
+                a_obj.get("delay_ms"), f"macros.items[{idx}].actions[{a_idx}].delay_ms", min_val=0, max_val=0xFFFFFFFF
+            )
+
+    return root
+
+
+def dict_to_dump(data: dict[str, Any]) -> FullConfigDump:
+    """Reconstruct a `FullConfigDump` from a validated backup JSON dict."""
+    validated = validate_backup_dict(data)
+
+    dev_raw = bytes.fromhex(validated["device_info"]["raw_hex"])
+    gm_raw = bytes.fromhex(validated["game_mode"]["raw_hex"])
+    led_raw = bytes.fromhex(validated["led_effect"]["raw_hex"])
+    key_raw = bytes.fromhex(validated["key_matrix"]["raw_hex"])
+    fn_raw = bytes.fromhex(validated["fn_key_matrix"]["raw_hex"])
+    def_fn_block = validated.get("default_fn_key_matrix")
     def_fn_raw = bytes.fromhex(def_fn_block["raw_hex"]) if def_fn_block else None
-    cled_raw = bytes.fromhex(data["custom_led"]["raw_hex"])
-    macro_idx_raw = bytes.fromhex(data["macros"]["index_raw_hex"])
+    cled_raw = bytes.fromhex(validated["custom_led"]["raw_hex"])
+    macro_idx_raw = bytes.fromhex(validated["macros"]["index_raw_hex"])
 
     macros = [
         MacroEntry(
             macro_id=item["macro_id"],
             offset=item["offset"],
-            actions=[MacroAction(**a) for a in item["actions"]],
+            actions=[
+                MacroAction(
+                    is_press=a["is_press"],
+                    action_type=a["action_type"],
+                    key_code=a["key_code"],
+                    delay_ms=a["delay_ms"],
+                )
+                for a in item["actions"]
+            ],
         )
-        for item in data["macros"]["items"]
+        for item in validated["macros"]["items"]
     ]
 
     return FullConfigDump(

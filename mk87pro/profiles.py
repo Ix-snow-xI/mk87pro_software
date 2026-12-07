@@ -8,7 +8,7 @@ import json
 from pathlib import Path
 import re
 
-from mk87pro.backup import dict_to_dump, dump_to_dict
+from mk87pro.backup import dict_to_dump, dump_to_dict, validate_backup_dict
 from mk87pro.protocol import FullConfigDump, ProtocolClient
 
 DEFAULT_PROFILES_DIR = Path("profiles")
@@ -38,7 +38,7 @@ class ProfileStore:
         result: list[ProfileSummary] = []
         for path in sorted(self.directory.glob("*.json")):
             try:
-                data = json.loads(path.read_text(encoding="utf-8"))
+                data = validate_backup_dict(json.loads(path.read_text(encoding="utf-8")))
                 result.append(
                     ProfileSummary(
                         name=data.get("profile_name", path.stem),

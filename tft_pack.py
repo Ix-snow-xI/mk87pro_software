@@ -79,24 +79,48 @@ def pixels_of(img, big_endian):
     return bytes(out)
 
 
-def load_frames(path, fit):
-    """Returns [(240x135 RGB QImage, delay in 1/100 s)]."""
+def load_frames(path, fit, max_frames=None):
+    """Returns [(240x135 RGB QImage, delay in 1/100 s)] with safe image limits."""
+    from pathlib import Path
+    import warnings
     from PySide6.QtGui import QImageReader
 
-    reader = QImageReader(str(path))
-    if not reader.canRead():
-        raise ValueError(f"Cannot read image/GIF: {path} ({reader.errorString()})")
+    p = Path(path)
+    if not p.exists() or not p.is_file():
+        raise FileNotFoundError(f"Image file not found: {path}")
+    if p.stat().st_size > 25 * 1024 * 1024:
+        raise ValueError(f"Image file exceeds 25 MB limit: {path}")
+    if hasattr(QImageReader, "setAllocationLimit"):
+        QImageReader.setAllocationLimit(256)
 
-    frames = []
-    while True:
-        img = reader.read()
-        if img.isNull():
-            break
-        delay_ms = reader.nextImageDelay()
-        cs = round(delay_ms / 10) or 10   # driver: delay||10
-        frames.append((fit_frame(img, fit), max(cs, 1)))
-        if not reader.supportsAnimation() or not reader.jumpToNextImage():
-            break
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        reader = QImageReader(str(p))
+        fmt = reader.format().data().decode("ascii", errors="ignore").lower()
+        if fmt == "jpg":
+            fmt = "jpeg"
+        if fmt not in {"gif", "png", "jpeg", "bmp", "webp"}:
+            raise ValueError(f"Unsupported image format {fmt!r}")
+        if not reader.canRead():
+            raise ValueError(f"Cannot read image/GIF: {path} ({reader.errorString()})")
+        sz = reader.size()
+        if sz.isValid() and (sz.width() <= 0 or sz.height() <= 0 or sz.width() * sz.height() > 40_000_000):
+            raise ValueError(f"Image dimensions {sz.width()}x{sz.height()} exceed 40M pixel limit")
+
+        frames = []
+        while True:
+            if max_frames is not None and len(frames) >= max_frames:
+                break
+            img = reader.read()
+            if img.isNull():
+                break
+            if img.width() <= 0 or img.height() <= 0 or img.width() * img.height() > 40_000_000:
+                raise ValueError(f"Decoded image dimensions {img.width()}x{img.height()} exceed 40M pixel limit")
+            delay_ms = reader.nextImageDelay()
+            cs = round(delay_ms / 10) or 10   # driver: delay||10
+            frames.append((fit_frame(img, fit), max(cs, 1)))
+            if not reader.supportsAnimation() or not reader.jumpToNextImage():
+                break
     if not frames:
         raise ValueError(f"No frames decoded from {path}")
     return frames
